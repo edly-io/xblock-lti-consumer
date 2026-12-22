@@ -164,7 +164,7 @@ class TrafficMatchTests(TestCase):
         self.assertFalse(matched)
 
     def test_unrelated_tool_is_not_matched(self):
-        matched, _ = self.matches({'TOOL_HOSTS': ['muzzylane.example']}, urls=['https://other-tool.example/launch'])
+        matched, _ = self.matches({'TOOL_HOSTS': ['selected-tool.example']}, urls=['https://other-tool.example/launch'])
         self.assertFalse(matched)
 
     def test_tool_host_matches(self):
@@ -198,12 +198,12 @@ class TrafficMatchTests(TestCase):
         self.assertFalse(matched)
 
     def test_external_id_matches_without_reading_urls(self):
-        matched, get_urls = self.matches({'EXTERNAL_IDS': ['mzl:cat']}, make_facts(external_id='mzl:cat'))
+        matched, get_urls = self.matches({'EXTERNAL_IDS': ['ext:cat']}, make_facts(external_id='ext:cat'))
         self.assertTrue(matched)
         get_urls.assert_not_called()
 
     def test_other_external_id_is_not_matched(self):
-        matched, _ = self.matches({'EXTERNAL_IDS': ['mzl:cat']}, make_facts(external_id='mzl:dog'))
+        matched, _ = self.matches({'EXTERNAL_IDS': ['ext:cat']}, make_facts(external_id='ext:dog'))
         self.assertFalse(matched)
 
     def test_missing_external_id_is_not_matched(self):
@@ -268,8 +268,8 @@ class TrafficMatchTests(TestCase):
         with patch('lti_consumer.plugin.traffic_log._context') as holder:
             context = TrafficContext(conf, 'keyset')
             holder.get.return_value = context
-            traffic_log.bind_external_config('mzl:cat', external)
-        self.assertEqual(context.config['external_id'], 'mzl:cat')
+            traffic_log.bind_external_config('ext:cat', external)
+        self.assertEqual(context.config['external_id'], 'ext:cat')
         self.assertEqual(context.config['client_id'], 'ext-client')
 
     def test_external_configuration_of_another_tool_is_not_bound(self):
@@ -631,7 +631,7 @@ class TrafficContextWriteTests(TrafficLogTestMixin, TestCase):
     """
     def write(self, body, **config):
         context = TrafficContext(TrafficLogConfig(config), 'ags.results')
-        context.write('response', 'oex_to_ml', body=body)
+        context.write('response', 'platform_to_tool', body=body)
         return self.records()
 
     def test_record_has_the_documented_fields(self):

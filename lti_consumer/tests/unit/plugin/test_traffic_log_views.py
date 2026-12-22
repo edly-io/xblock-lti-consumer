@@ -114,7 +114,7 @@ class TrafficViewTestCase(ResetSequencesAfterTestMixin, TrafficLogTestMixin, Lti
         """
         Create a line item through the API.
         """
-        payload = {'scoreMaximum': 10, 'label': 'Created', 'resourceId': 'mzl_cat_1', 'tag': 'grade'}
+        payload = {'scoreMaximum': 10, 'label': 'Created', 'resourceId': 'ext_cat_1', 'tag': 'grade'}
         payload.update(changes)
         return self.client.post(self.list_url, data=json.dumps(payload), content_type=LINE_ITEM_CONTENT_TYPE)
 
@@ -265,7 +265,7 @@ class TrafficLaunchTests(TrafficViewTestCase):
     def test_login_start_logs_the_parameters_sent_to_the_tool(self):
         self.launch()
         (login_start,) = self.records(kind='oidc.login_start')
-        self.assertEqual(login_start['direction'], 'oex_to_ml')
+        self.assertEqual(login_start['direction'], 'platform_to_tool')
         self.assertEqual(login_start['body']['url'], f'http://{TOOL_HOST}/oidc')
         self.assertEqual(login_start['body']['message_type'], 'LtiResourceLinkRequest')
         self.assertEqual(login_start['body']['parameters']['login_hint'], LEARNER_EXTERNAL_ID)
@@ -274,7 +274,7 @@ class TrafficLaunchTests(TrafficViewTestCase):
     def test_launch_request_keeps_the_query_and_the_opaque_login_hint(self):
         self.launch()
         (request,) = self.records(event='request', kind='launch')
-        self.assertEqual(request['direction'], 'ml_to_oex')
+        self.assertEqual(request['direction'], 'tool_to_platform')
         self.assertEqual(request['method'], 'GET')
         self.assertEqual(request['query']['login_hint'], LEARNER_EXTERNAL_ID)
         self.assertEqual(request['query']['state'], 'st')
@@ -411,8 +411,12 @@ class TrafficKeysetTests(TrafficViewTestCase):
         response = self.client.get(self.keyset_url())
         self.assertEqual(response.status_code, 200)
         request, logged = self.records()
-        self.assertEqual((request['event'], request['direction'], request['kind']), ('request', 'ml_to_oex', 'keyset'))
-        self.assertEqual((logged['event'], logged['direction'], logged['status']), ('response', 'oex_to_ml', 200))
+        self.assertEqual(
+            (request['event'], request['direction'], request['kind']), ('request', 'tool_to_platform', 'keyset'),
+        )
+        self.assertEqual(
+            (logged['event'], logged['direction'], logged['status']), ('response', 'platform_to_tool', 200),
+        )
         self.assertEqual(request['corr_id'], logged['corr_id'])
 
     def test_platform_keyset_body_holds_public_members_only(self):
@@ -474,7 +478,7 @@ class TrafficKeysetTests(TrafficViewTestCase):
     def test_tool_keyset_fetch_is_logged_with_its_public_keys(self):
         self.assertEqual(self.request_token().status_code, 200)
         (fetch,) = self.records(kind='tool_keyset')
-        self.assertEqual((fetch['event'], fetch['direction']), ('outbound', 'oex_to_ml'))
+        self.assertEqual((fetch['event'], fetch['direction']), ('outbound', 'platform_to_tool'))
         self.assertEqual(fetch['body']['url'], f'http://{TOOL_HOST}/keys')
         self.assertTrue(fetch['body']['ok'])
         self.assertEqual(fetch['body']['keys'][0]['kid'], 'tool-key-1')
@@ -592,7 +596,7 @@ class TrafficLineItemTests(TrafficViewTestCase):
         self.assertEqual((logged['event'], logged['kind'], logged['status']), ('response', 'ags.create', 201))
         self.assertEqual(request['corr_id'], logged['corr_id'])
         self.assertEqual(request['body']['label'], 'Created')
-        self.assertEqual(request['body']['resourceId'], 'mzl_cat_1')
+        self.assertEqual(request['body']['resourceId'], 'ext_cat_1')
         self.assertEqual(logged['body']['label'], 'Created')
 
     def test_request_logs_the_bearer_token_claims_and_scheme(self):
@@ -1082,7 +1086,7 @@ class TrafficDeepLinkingResponseTests(ResetSequencesAfterTestMixin, TrafficLogTe
         }
         self.assertEqual(self.post([item]).status_code, 200)
         request, logged = self.records()
-        self.assertEqual((request['kind'], request['direction']), ('dl.response', 'ml_to_oex'))
+        self.assertEqual((request['kind'], request['direction']), ('dl.response', 'tool_to_platform'))
         claims = request['body']['JWT']['claims']
         self.assertEqual(claims['https://purl.imsglobal.org/spec/lti-dl/claim/content_items'][0]['url'], item['url'])
         self.assertEqual(set(request['body']['JWT']), {'header', 'claims'})

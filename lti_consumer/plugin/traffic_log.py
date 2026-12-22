@@ -63,8 +63,8 @@ MATCH_CACHE_TIMEOUT = 600
 MIN_KNOWN_VALUE_LENGTH = 3
 MAX_ERROR_CHAIN = 5
 
-TOOL_TO_PLATFORM = 'ml_to_oex'
-PLATFORM_TO_TOOL = 'oex_to_ml'
+TOOL_TO_PLATFORM = 'tool_to_platform'
+PLATFORM_TO_TOOL = 'platform_to_tool'
 
 BROWSER_KINDS = frozenset({'launch', 'dl.response'})
 BROWSER_HEADERS = frozenset({'content-type', 'content-length', 'host'})
