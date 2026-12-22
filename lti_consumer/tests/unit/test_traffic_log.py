@@ -3,7 +3,9 @@ Unit tests for the LTI 1.3 traffic log: the setting check, the tool matcher, the
 """
 import base64
 import json
+import logging
 import random
+import sys
 import time
 from datetime import timedelta
 from unittest.mock import Mock, patch
@@ -15,7 +17,7 @@ from django.utils import timezone
 from edx_django_utils.cache import RequestCache
 
 from lti_consumer.models import LtiConfiguration
-from lti_consumer.plugin import traffic_log
+from lti_consumer.plugin import compat, traffic_log
 from lti_consumer.plugin.traffic_log import Redactor, TrafficContext, TrafficLogConfig
 from lti_consumer.tests.traffic_log_utils import (
     JWT_PATTERN,
@@ -25,6 +27,7 @@ from lti_consumer.tests.traffic_log_utils import (
     LEARNER_USERNAME,
     CaptureHandler,
     TrafficLogTestMixin,
+    patch_traffic_flag,
     reassemble,
     traffic_conf,
 )
@@ -54,21 +57,27 @@ def make_facts(**changes):
 @ddt.ddt
 class TrafficLogSettingTests(TestCase):
     """
-    Test when `LTI_TRAFFIC_LOG` turns the log on.
+    Test when `LTI_TRAFFIC_LOG` and the waffle flag turn the log on.
     """
+    def setUp(self):
+        super().setUp()
+        flag = patch_traffic_flag()
+        flag.start()
+        self.addCleanup(flag.stop)
+
     def test_off_when_setting_is_missing(self):
         self.assertIsNone(traffic_log.get_active_config())
 
-    @ddt.data(
-        {},
-        {'ENABLED': False},
-        {'ENABLED': 'true'},
-        {'ENABLED': 1},
-        {'ENABLED': None},
-    )
-    def test_off_unless_enabled_is_exactly_true(self, overrides):
-        with override_settings(LTI_TRAFFIC_LOG={**traffic_conf(), 'ENABLED': None, **overrides}):
+    def test_off_when_the_flag_is_off(self):
+        with override_settings(LTI_TRAFFIC_LOG=traffic_conf()), patch_traffic_flag(False):
             self.assertIsNone(traffic_log.get_active_config())
+
+    @ddt.data(True, False, None)
+    def test_enabled_key_is_ignored(self, enabled):
+        with override_settings(LTI_TRAFFIC_LOG=traffic_conf(ENABLED=enabled)):
+            self.assertIsNotNone(traffic_log.get_active_config())
+            with patch_traffic_flag(False):
+                self.assertIsNone(traffic_log.get_active_config())
 
     @ddt.data(None, '', 'not a date', '2020-01-01T00:00:00Z', 12345)
     def test_off_when_enabled_until_is_missing_invalid_or_past(self, until):
@@ -80,6 +89,61 @@ class TrafficLogSettingTests(TestCase):
         del conf['ENABLED_UNTIL']
         with override_settings(LTI_TRAFFIC_LOG=conf):
             self.assertIsNone(traffic_log.get_active_config())
+
+    @ddt.data(None, {}, 'yes')
+    def test_flag_is_not_read_when_the_setting_is_unset_or_empty(self, conf):
+        with override_settings(LTI_TRAFFIC_LOG=conf), \
+                patch('lti_consumer.plugin.compat.get_traffic_log_waffle_flag') as get_flag:
+            self.assertIsNone(traffic_log.get_active_config())
+        get_flag.assert_not_called()
+
+    def test_flag_is_not_read_when_the_setting_is_missing(self):
+        with override_settings():
+            from django.conf import settings  # pylint: disable=import-outside-toplevel
+            del settings.LTI_TRAFFIC_LOG
+            with patch('lti_consumer.plugin.compat.get_traffic_log_waffle_flag') as get_flag:
+                self.assertIsNone(traffic_log.get_active_config())
+        get_flag.assert_not_called()
+
+    @ddt.data(None, '', 'not a date', '2020-01-01T00:00:00Z', 12345)
+    def test_flag_is_not_read_when_enabled_until_is_missing_invalid_or_past(self, until):
+        with override_settings(LTI_TRAFFIC_LOG={**traffic_conf(), 'ENABLED_UNTIL': until}), \
+                patch('lti_consumer.plugin.compat.get_traffic_log_waffle_flag') as get_flag:
+            self.assertIsNone(traffic_log.get_active_config())
+        get_flag.assert_not_called()
+
+    def test_flag_is_read_once_with_a_valid_setting(self):
+        with override_settings(LTI_TRAFFIC_LOG=traffic_conf()), patch_traffic_flag() as get_flag:
+            self.assertIsNotNone(traffic_log.get_active_config())
+        get_flag.assert_called_once_with()
+        get_flag.return_value.is_enabled.assert_called_once_with()
+
+    def enable_logging(self):
+        """
+        `test.py` disables logging, so switch it back on for the test.
+        """
+        logging.disable(logging.NOTSET)
+        self.addCleanup(logging.disable, logging.CRITICAL)
+
+    def test_flag_getter_import_error_turns_the_log_off_with_one_class_only_warning(self):
+        self.enable_logging()
+        with override_settings(LTI_TRAFFIC_LOG=traffic_conf()), \
+                patch('lti_consumer.plugin.compat.get_traffic_log_waffle_flag',
+                      side_effect=ImportError('secret module text')), \
+                self.assertLogs(traffic_log.log, level='WARNING') as logs:
+            self.assertIsNone(traffic_log.get_active_config())
+        self.assertEqual(logs.output, ['WARNING:lti_consumer.plugin.traffic_log:'
+                                       'LTI traffic log failed in get_active_config: ImportError.'])
+
+    def test_flag_lookup_error_turns_the_log_off_with_one_class_only_warning(self):
+        self.enable_logging()
+        with override_settings(LTI_TRAFFIC_LOG=traffic_conf()), \
+                patch_traffic_flag() as get_flag, \
+                self.assertLogs(traffic_log.log, level='WARNING') as logs:
+            get_flag.return_value.is_enabled.side_effect = RuntimeError('secret table text')
+            self.assertIsNone(traffic_log.get_active_config())
+        self.assertEqual(logs.output, ['WARNING:lti_consumer.plugin.traffic_log:'
+                                       'LTI traffic log failed in get_active_config: RuntimeError.'])
 
     def test_on_until_a_future_time(self):
         with override_settings(LTI_TRAFFIC_LOG=traffic_conf()):
@@ -706,7 +770,6 @@ class TrafficContextWriteTests(TrafficLogTestMixin, TestCase):
         self.assertEqual(self.records()[0]['body'], {'t': 'caf\u00e9 \u2603'})
 
     def test_records_are_not_passed_to_the_root_logger(self):
-        import logging  # pylint: disable=import-outside-toplevel
         root_capture = CaptureHandler()
         logging.getLogger().addHandler(root_capture)
         self.addCleanup(logging.getLogger().removeHandler, root_capture)
@@ -844,3 +907,21 @@ class RequestHeaderTests(TestCase):
         headers = self.headers(REMOTE_ADDR='203.0.113.9', HTTP_USER_AGENT='Mozilla/5.0 (X11)')
         self.assertNotIn('client_ip', headers)
         self.assertNotIn('User-Agent', headers)
+
+
+class TrafficLogWaffleFlagTests(TestCase):
+    """
+    Test the compat getter of the traffic log waffle flag, with a fake `edx_toggles.toggles` module.
+    """
+    def test_flag_has_the_documented_name_and_no_course(self):
+        flag_class = Mock()
+        fake_toggles = Mock(WaffleFlag=flag_class)
+        fake_package = Mock(toggles=fake_toggles)
+        with patch.dict(sys.modules, {'edx_toggles': fake_package, 'edx_toggles.toggles': fake_toggles}):
+            flag = compat.get_traffic_log_waffle_flag()
+            flag.is_enabled()
+        self.assertEqual(flag_class.call_args.args[0], 'lti_consumer.enable_traffic_log')
+        flag_class.return_value.is_enabled.assert_called_once_with()
+
+    def test_flag_name_constant(self):
+        self.assertEqual(f'{compat.WAFFLE_NAMESPACE}.{compat.ENABLE_TRAFFIC_LOG}', 'lti_consumer.enable_traffic_log')

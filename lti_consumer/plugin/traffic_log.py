@@ -2,19 +2,21 @@
 Traffic log for LTI 1.3 exchanges between the platform and selected tools.
 
 Writes one JSON record per request, response or outbound call to the ``lti_consumer.traffic`` logger, for the LTI
-configurations selected by the ``LTI_TRAFFIC_LOG`` setting. Opaque ids are kept. Names, emails, usernames, free text
-comments, browser IPs and user agents are redacted. Credentials are never written: a JWT is reduced to its decoded
-header and claims.
+configurations selected by the ``LTI_TRAFFIC_LOG`` setting, while the ``lti_consumer.enable_traffic_log`` waffle flag
+is on. Opaque ids are kept. Names, emails, usernames, free text comments, browser IPs and user agents are redacted.
+Credentials are never written: a JWT is reduced to its decoded header and claims.
 
 The functions called by views, key handlers and signals never raise and never change a response. A failure in here is
 reported as a warning on this module's own logger, with the exception class only.
 
 .. setting_name: LTI_TRAFFIC_LOG
 .. setting_default: {}
-.. setting_description: Dictionary that turns on the LTI 1.3 traffic log. ``ENABLED`` must be ``True``,
-   ``ENABLED_UNTIL`` must be an ISO 8601 date and time in the future (UTC when it has no offset) and ``MATCH`` must
-   select the LTI configuration, otherwise nothing is written. ``MATCH`` takes the lists ``TOOL_HOSTS``,
-   ``CLIENT_IDS``, ``EXTERNAL_IDS`` and ``CONFIG_IDS`` (the ``config_id`` UUID), and one hit in any list is enough.
+.. setting_description: Dictionary that configures the LTI 1.3 traffic log. The log is switched on and off with the
+   global waffle flag ``lti_consumer.enable_traffic_log`` in the Django admin (``/admin/waffle/flag/``). An ``ENABLED``
+   key in this setting is ignored. ``ENABLED_UNTIL`` is required and must be an ISO 8601 date and time in the future
+   (UTC when it has no offset), so that the log stops even if the flag is left on. ``MATCH`` must select the LTI
+   configuration, otherwise nothing is written. ``MATCH`` takes the lists ``TOOL_HOSTS``, ``CLIENT_IDS``,
+   ``EXTERNAL_IDS`` and ``CONFIG_IDS`` (the ``config_id`` UUID), and one hit in any list is enough.
    ``MAX_BODY_CHARS`` (64000) caps one body, ``MAX_LINE_BYTES`` (at most 4000) caps one line, and
    ``LOG_COMMENT_TEXT`` (``False``) writes the text of AGS comments instead of their structure.
 .. setting_warning: The ``lti_consumer.traffic`` logger needs its own handler with a message-only formatter. Without a
@@ -196,9 +198,13 @@ def _is_before(until):
 def get_active_config():
     """
     Return the `TrafficLogConfig` when the traffic log is on right now, else `None`.
+
+    The waffle flag is looked up last, so that a platform without the setting never pays for the lookup.
     """
-    raw = getattr(settings, 'LTI_TRAFFIC_LOG', None) or {}
-    if raw.get('ENABLED') is not True or not _is_before(raw.get('ENABLED_UNTIL')):
+    raw = getattr(settings, 'LTI_TRAFFIC_LOG', None)
+    if not raw or not _is_before(raw.get('ENABLED_UNTIL')):
+        return None
+    if not compat.get_traffic_log_waffle_flag().is_enabled():
         return None
     return TrafficLogConfig(raw)
 

@@ -8,6 +8,7 @@ import logging
 import re
 from collections import defaultdict
 from datetime import timedelta
+from unittest.mock import patch
 
 from django.core.cache import cache
 from django.test import override_settings
@@ -42,15 +43,24 @@ AGS_SCOPE = 'https://purl.imsglobal.org/spec/lti-ags/scope/'
 
 def traffic_conf(**changes):
     """
-    Return a `LTI_TRAFFIC_LOG` setting that is on for `TOOL_HOST`, with `changes` applied.
+    Return a `LTI_TRAFFIC_LOG` setting that selects `TOOL_HOST`, with `changes` applied.
     """
     conf = {
-        'ENABLED': True,
         'ENABLED_UNTIL': (timezone.now() + timedelta(days=1)).isoformat(),
         'MATCH': {'TOOL_HOSTS': [TOOL_HOST]},
     }
     conf.update(changes)
     return conf
+
+
+def patch_traffic_flag(enabled=True):
+    """
+    Return a patcher that makes the traffic log waffle flag answer `enabled`. The flag class needs edx-platform.
+    """
+    return patch(
+        'lti_consumer.plugin.compat.get_traffic_log_waffle_flag',
+        **{'return_value.is_enabled.return_value': enabled},
+    )
 
 
 class CaptureHandler(logging.Handler):
@@ -125,6 +135,10 @@ class TrafficLogTestMixin:
         setting = override_settings(LTI_TRAFFIC_LOG=self.traffic_setting or traffic_conf())
         setting.enable()
         self.addCleanup(setting.disable)
+
+        flag = patch_traffic_flag()
+        flag.start()
+        self.addCleanup(flag.stop)
 
     def tearDown(self):
         if self.check_lines_on_teardown:

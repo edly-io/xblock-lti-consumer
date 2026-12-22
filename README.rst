@@ -250,13 +250,22 @@ LTI 1.3 Traffic Log
 -------------------
 
 To compare what a tool sent with what the platform received and answered, turn on the traffic log for that tool. It is
-off by default, stops by itself at ``ENABLED_UNTIL`` and covers launches, keysets in both directions, access tokens,
-LTI-AGS, Deep Linking and the outcome of publishing a score to the gradebook.
+off by default and covers launches, keysets in both directions, access tokens, LTI-AGS, Deep Linking and the outcome of
+publishing a score to the gradebook.
+
+1. Select the tool with the ``LTI_TRAFFIC_LOG`` setting below. ``ENABLED_UNTIL`` is required. The log stops at that
+   time even if the flag is left on.
+2. In the Django admin, open ``/admin/waffle/flag/``, add a flag named ``lti_consumer.enable_traffic_log`` and set
+   **Everyone** to **Yes**. Set it to **No** to stop logging. No deploy is needed.
+
+Use **Everyone** rather than the user or percent options. Requests from a tool's server carry no user or cookies, so
+those options would log only part of an exchange. **Unknown** is not off, because a new flag is on for superusers by
+default. The flag is global and has no course override. Without the setting it has no effect and is not looked up. If
+the flag can't be read, the log is off and a warning is logged.
 
 .. code:: python
 
     LTI_TRAFFIC_LOG = {
-        "ENABLED": True,
         "ENABLED_UNTIL": "2030-01-31T00:00:00Z",  # ISO 8601. Missing or invalid means off.
         "MATCH": {  # One hit in any list selects the configuration. Empty lists select nothing.
             "TOOL_HOSTS": ["tool.example.com"],  # Exact host of the OIDC, launch, keyset or Deep Linking URL.
@@ -268,6 +277,8 @@ LTI-AGS, Deep Linking and the outcome of publishing a score to the gradebook.
         "MAX_LINE_BYTES": 4000,  # Values above 4000 are lowered to 4000.
         "LOG_COMMENT_TEXT": False,
     }
+
+The setting has no on/off key. An ``ENABLED`` key is ignored, whatever its value.
 
 The ``lti_consumer.traffic`` logger does not propagate, so give it its own handler with a message-only formatter
 (``raw`` in Open edX) and the ``INFO`` level. Without a handler nothing is written. Do not use the shared ``console``

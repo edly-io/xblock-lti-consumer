@@ -40,6 +40,7 @@ from lti_consumer.tests.traffic_log_utils import (
     ResetSequencesAfterTestMixin,
     TrafficLogTestMixin,
     find_leaks,
+    patch_traffic_flag,
     traffic_conf,
 )
 from lti_consumer.tests.unit.plugin.test_views_lti_ags import LtiAgsLineItemViewSetTestCase
@@ -1210,8 +1211,6 @@ class TrafficOffAndFilterTests(TrafficViewTestCase):
 
     @ddt.data(
         {},
-        {'ENABLED': False},
-        {'ENABLED': 'True'},
         {'ENABLED_UNTIL': '2020-01-01T00:00:00Z'},
         {'ENABLED_UNTIL': ''},
         {'ENABLED_UNTIL': 'junk'},
@@ -1230,6 +1229,12 @@ class TrafficOffAndFilterTests(TrafficViewTestCase):
         self.assertEqual(statuses, self.NORMAL_STATUSES)
         self.assertEqual(self.capture.lines, [])
 
+    def test_flag_off_writes_nothing_and_the_responses_are_the_normal_ones(self):
+        with patch_traffic_flag(False):
+            statuses = self.run_requests()
+        self.assertEqual(statuses, self.NORMAL_STATUSES)
+        self.assertEqual(self.capture.lines, [])
+
     def test_setting_missing_entirely_writes_nothing(self):
         with override_settings():
             from django.conf import settings  # pylint: disable=import-outside-toplevel
@@ -1238,7 +1243,7 @@ class TrafficOffAndFilterTests(TrafficViewTestCase):
         self.assertEqual(self.capture.lines, [])
 
     def test_nothing_is_built_when_the_log_is_off(self):
-        with override_settings(LTI_TRAFFIC_LOG={'ENABLED': False}), \
+        with patch_traffic_flag(False), \
                 patch.object(traffic_log, 'TrafficContext') as context_class, \
                 patch.object(traffic_log, '_get_model') as get_model:
             self.run_requests()
@@ -1325,6 +1330,38 @@ class TrafficFailureIsolationTests(TrafficViewTestCase):
         self.assertEqual((response.status_code, response.content), (200, expected))
         self.assertTrue(self.hook_failures.lines)
         self.assertTrue(all('OSError' in line and 'disk full' not in line for line in self.hook_failures.lines))
+
+    def flag_failure_lines(self):
+        """
+        Return the warnings written for a failed flag lookup.
+        """
+        return [line for line in self.hook_failures.lines if 'get_active_config' in line]
+
+    def test_flag_import_error_does_not_change_the_keyset_response(self):
+        url = reverse('lti_consumer:lti_consumer.public_keyset_endpoint', args=[self.lti_config.config_id])
+        expected = self.client.get(url).content
+        self.capture.lines.clear()
+        self.hook_failures.lines.clear()
+        with patch('lti_consumer.plugin.compat.get_traffic_log_waffle_flag',
+                   side_effect=ImportError('secret module text')):
+            response = self.client.get(url)
+        self.assertEqual((response.status_code, response.content), (200, expected))
+        self.assertEqual(self.capture.lines, [])
+        self.assertTrue(self.flag_failure_lines())
+        self.assertTrue(all(
+            line == 'LTI traffic log failed in get_active_config: ImportError.' for line in self.hook_failures.lines
+        ))
+
+    def test_flag_lookup_error_does_not_change_the_token_response(self):
+        with patch_traffic_flag() as get_flag:
+            get_flag.return_value.is_enabled.side_effect = RuntimeError('secret table text')
+            response = self.request_token('unreachable')
+        self.assertEqual((response.status_code, response.json()), (400, {'error': 'invalid_client'}))
+        self.assertEqual(self.capture.lines, [])
+        self.assertTrue(self.flag_failure_lines())
+        self.assertTrue(all(
+            line == 'LTI traffic log failed in get_active_config: RuntimeError.' for line in self.hook_failures.lines
+        ))
 
     def test_logger_failure_does_not_change_the_token_response(self):
         with patch.object(traffic_log.traffic_logger, 'info', side_effect=OSError('disk full')):
