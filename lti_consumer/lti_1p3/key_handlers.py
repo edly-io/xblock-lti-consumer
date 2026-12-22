@@ -15,6 +15,8 @@ import jwt
 from edx_django_utils.monitoring import function_trace
 from jwt.api_jwk import PyJWK
 
+from lti_consumer.plugin import traffic_log
+
 from . import exceptions
 
 log = logging.getLogger(__name__)
@@ -72,6 +74,7 @@ class ToolKeyHandler:
         keyset = []
 
         if self.keyset_url:
+            started = traffic_log.tool_keyset_fetch_started()
             try:
                 keys = jwt.PyJWKClient(self.keyset_url).get_jwk_set()
             except Exception as err:
@@ -79,11 +82,13 @@ class ToolKeyHandler:
                 # an Exception object explicitly.
                 # Beware that many different scenarios are being handled
                 # as an invalid key when the JWK loading fails.
+                traffic_log.log_tool_keyset(self.keyset_url, started, error=err)
                 log.warning(
                     'An error was encountered while importing the LTI tool\'s keys from a JWKS URL. '
                     'The RSA keys could not be loaded.'
                 )
                 raise exceptions.NoSuitableKeys() from err
+            traffic_log.log_tool_keyset(self.keyset_url, started, jwk_set=keys)
             keyset.extend(keys.keys)
 
         if self.public_key:

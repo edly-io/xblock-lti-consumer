@@ -9,6 +9,7 @@ from edx_django_utils.monitoring import function_trace
 from django.conf import settings
 
 from lti_consumer.lti_1p3.exceptions import InvalidClaimValue
+from lti_consumer.plugin import traffic_log
 from lti_consumer.utils import cache_lti_1p3_launch_data, check_token_claim, get_data_from_cache
 
 from . import constants, exceptions
@@ -158,6 +159,7 @@ class LtiConsumer1p3:
             login_hint,
             launch_data_key,
         )
+        traffic_log.log_login_start(launch_data, self.oidc_url, parameters)
 
         return oidc_url + urlencode(parameters)
 

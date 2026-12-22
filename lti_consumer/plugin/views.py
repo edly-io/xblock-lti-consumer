@@ -13,6 +13,7 @@ from django.db import transaction
 from django.http import Http404, JsonResponse
 from django.shortcuts import render
 from django.utils.crypto import get_random_string
+from django.utils.decorators import method_decorator
 from django.views.decorators.clickjacking import xframe_options_exempt, xframe_options_sameorigin
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
@@ -46,7 +47,8 @@ from lti_consumer.lti_1p3.extensions.rest_framework.serializers import (LtiAgsLi
                                                                         LtiNrpsContextMembershipPIISerializer)
 from lti_consumer.lti_1p3.extensions.rest_framework.utils import IgnoreContentNegotiation
 from lti_consumer.models import LtiAgsLineItem, LtiConfiguration, LtiDlContentItem
-from lti_consumer.plugin import compat
+from lti_consumer.plugin import compat, traffic_log
+from lti_consumer.plugin.traffic_log import lti_traffic_logged
 from lti_consumer.signals.signals import LTI_1P3_PROCTORING_ASSESSMENT_STARTED
 from lti_consumer.track import track_event
 from lti_consumer.utils import _, get_data_from_cache, get_lti_1p3_context_types_claim, get_lti_api_base
@@ -85,6 +87,7 @@ def has_block_access(user, block, course_key):
 
 
 @require_http_methods(["GET"])
+@lti_traffic_logged('keyset')
 def public_keyset_endpoint(
     request,
     usage_id=None,
@@ -115,10 +118,12 @@ def public_keyset_endpoint(
         public_jwk = {}
         if usage_id:
             lti_config = LtiConfiguration.objects.get(location=UsageKey.from_string(usage_id))
+            traffic_log.bind_config(lti_config)
             version = lti_config.version
             public_jwk = lti_config.lti_1p3_public_jwk
         elif lti_config_id:
             lti_config = LtiConfiguration.objects.get(config_id=lti_config_id)
+            traffic_log.bind_config(lti_config)
             version = lti_config.version
             public_jwk = lti_config.lti_1p3_public_jwk
         elif external_app and external_slug:
@@ -127,6 +132,7 @@ def public_keyset_endpoint(
             if not lti_config:
                 raise ExternalConfigurationNotFound("External LTI configuration not found")
 
+            traffic_log.bind_external_config(external_id, lti_config)
             version = lti_config.get("version")
             public_jwk = lti_config.get("lti_1p3_public_jwk", {})
 
@@ -154,6 +160,7 @@ def public_keyset_endpoint(
 @require_http_methods(["GET", "POST"])
 @xframe_options_exempt
 @csrf_exempt
+@lti_traffic_logged('launch')
 def launch_gate_endpoint(request, suffix=None):  # pylint: disable=unused-argument
     """
     Receives an LTI 1.3 authentication request from an LTI tool and returns an LTI 1.3 authentication response.
@@ -225,9 +232,12 @@ def launch_gate_endpoint(request, suffix=None):  # pylint: disable=unused-argume
         log.error("Invalid config_id '%s' for LTI 1.3 Launch callback", config_id)
         raise Http404 from exc
 
+    traffic_log.bind_config(lti_config, launch_data)
+
     if lti_config.version != LtiConfiguration.LTI_1P3:
         error_msg = f"The LTI Version of the following configuration is not LTI 1.3: {lti_config}"
         log.error(error_msg)
+        traffic_log.note_result('invalid_lti_version')
         return render(
             request,
             'html/lti_launch_error.html',
@@ -307,6 +317,7 @@ def launch_gate_endpoint(request, suffix=None):  # pylint: disable=unused-argume
                     f"data does not represent a valid context_type."
                 )
                 log.error(error_msg)
+                traffic_log.note_result('invalid_context_type')
                 return render(
                     request,
                     'html/lti_launch_error.html',
@@ -414,6 +425,7 @@ def launch_gate_endpoint(request, suffix=None):  # pylint: disable=unused-argume
                 preflight_response=preflight_response,
             )
         })
+        traffic_log.log_id_token(context['launch_url'], context['launch_request'])
         event = {
             'lti_version': lti_config.version,
             'user_roles': user_role,
@@ -430,9 +442,12 @@ def launch_gate_endpoint(request, suffix=None):  # pylint: disable=unused-argume
             user_id,
             context['launch_url'],
         )
+        traffic_log.note_result('launched')
 
         return render(request, 'html/lti_1p3_launch.html', context)
     except Lti1p3Exception as exc:
+        traffic_log.note_result('launch_error')
+        traffic_log.note_error(exc)
         resource_link_id = launch_data.resource_link_id
         error_msg = f"Error preparing LTI 1.3 launch for resource with resource_link_id {resource_link_id}: {exc}"
         log.warning(
@@ -444,6 +459,8 @@ def launch_gate_endpoint(request, suffix=None):  # pylint: disable=unused-argume
         context.update({"error_msg": error_msg})
         return render(request, 'html/lti_launch_error.html', context, status=HTTP_400_BAD_REQUEST)
     except AssertionError as exc:
+        traffic_log.note_result('permission_denied')
+        traffic_log.note_error(exc)
         resource_link_id = launch_data.resource_link_id
         log.warning(
             "Permission on resource with resource_link_id %r denied for user %r: %s",
@@ -458,6 +475,7 @@ def launch_gate_endpoint(request, suffix=None):  # pylint: disable=unused-argume
 @csrf_exempt
 @xframe_options_sameorigin
 @require_http_methods(["POST"])
+@lti_traffic_logged('token')
 def access_token_endpoint(
     request,
     lti_config_id=None,
@@ -490,10 +508,12 @@ def access_token_endpoint(
         lti_consumer = None
         if usage_id:
             lti_config = LtiConfiguration.objects.get(location=UsageKey.from_string(usage_id))
+            traffic_log.bind_config(lti_config)
             version = lti_config.version
             lti_consumer = lti_config.get_lti_consumer()
         elif lti_config_id:
             lti_config = LtiConfiguration.objects.get(config_id=lti_config_id)
+            traffic_log.bind_config(lti_config)
             version = lti_config.version
             lti_consumer = lti_config.get_lti_consumer()
         elif external_app and external_slug:
@@ -502,6 +522,7 @@ def access_token_endpoint(
             if not lti_config:
                 raise ExternalConfigurationNotFound("External LTI configuration not found")
 
+            traffic_log.bind_external_config(external_id, lti_config)
             version = lti_config.get("version")
             # External LTI configurations don't have a get_lti_consumer method
             # so we initialize the LtiConsumer1p3 class using the external config data.
@@ -542,6 +563,7 @@ def access_token_endpoint(
         return JsonResponse(token)
     except Exception:  # pylint: disable=broad-except
         exc_info = sys.exc_info()
+        traffic_log.note_error(exc_info[1])
 
         # Handle errors and return a proper response
         if exc_info[0] == MissingRequiredClaim:
@@ -569,6 +591,7 @@ def access_token_endpoint(
 @xframe_options_sameorigin
 # Post only, as required by LTI-DL Specification
 @require_http_methods(["POST"])
+@lti_traffic_logged('dl.response')
 def deep_linking_response_endpoint(request, lti_config_id=None):
     """
     Deep Linking response endpoint where tool can send back Deep Linking
@@ -581,6 +604,7 @@ def deep_linking_response_endpoint(request, lti_config_id=None):
     try:
         # Retrieve LTI configuration
         lti_config = LtiConfiguration.objects.get(id=lti_config_id)
+        traffic_log.bind_config(lti_config)
 
         # Get LTI consumer
         lti_consumer = lti_config.get_lti_consumer()
@@ -622,6 +646,8 @@ def deep_linking_response_endpoint(request, lti_config_id=None):
                     attributes=serializer.validated_data,
                 )
 
+        traffic_log.note_result('saved', items_saved=len(content_items))
+
         # Display sucess page to indicate that LTI DL Content was
         # saved successfully and auto-close after a few seconds.
         return render(request, 'html/lti-dl/dl_response_saved.html')
@@ -633,6 +659,8 @@ def deep_linking_response_endpoint(request, lti_config_id=None):
     # If the deep linking content type is not supported
     except LtiDeepLinkingContentTypeNotSupported as exc:
         log.info("One of the selected LTI Content Types is not supported: %s", exc)
+        traffic_log.note_result('content_type_not_supported')
+        traffic_log.note_error(exc)
         return render(
             request,
             'html/lti-dl/dl_response_error.html',
@@ -647,6 +675,8 @@ def deep_linking_response_endpoint(request, lti_config_id=None):
             request.user,
             exc,
         )
+        traffic_log.note_result('permission_denied')
+        traffic_log.note_error(exc)
         return render(
             request,
             'html/lti-dl/dl_response_error.html',
@@ -773,6 +803,7 @@ def _summarize_ags_error(response_data, max_len=200):
     return _truncate_for_log(response_data, max_len)
 
 
+@method_decorator(lti_traffic_logged('ags'), name='dispatch')
 class LtiAgsLineItemViewset(viewsets.ModelViewSet):
     """
     LineItem endpoint implementation from LTI Advantage.
@@ -811,7 +842,9 @@ class LtiAgsLineItemViewset(viewsets.ModelViewSet):
         """
         lti_config_id = self.kwargs.get('lti_config_id')
         line_item_id = self.kwargs.get('pk')
+        traffic_log.bind_ags_request(self.action, lti_config_id, line_item_id)
         payload = request.data if request.method in ('POST', 'PUT', 'PATCH') else request.query_params
+        traffic_log.log_request(payload if request.method in ('POST', 'PUT', 'PATCH') else None)
 
         log.info(
             'LTI AGS request received: action=%s method=%s lti_config_id=%s line_item_id=%s '
@@ -834,6 +867,13 @@ class LtiAgsLineItemViewset(viewsets.ModelViewSet):
         )
 
         super().initial(request, *args, **kwargs)
+
+    def handle_exception(self, exc):
+        """
+        Record the cause of a failed LTI AGS request in the traffic log before it is turned into a response.
+        """
+        traffic_log.note_error(exc)
+        return super().handle_exception(exc)
 
     def finalize_response(self, request, response, *args, **kwargs):
         """
@@ -937,6 +977,7 @@ class LtiAgsLineItemViewset(viewsets.ModelViewSet):
         # Using `filter` and `first` so that when a score does not exist,
         # `existing_score` is set to `None`. Using `get` will raise `DoesNotExist`
         existing_score = line_item.scores.filter(user_id=user_id).first()
+        traffic_log.note_previous_score(existing_score)
 
         serializer = LtiAgsScoreSerializer(
             instance=existing_score,
