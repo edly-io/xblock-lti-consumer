@@ -14,6 +14,7 @@ import ddt
 import jwt
 from Cryptodome.PublicKey import RSA
 from django.contrib.auth import get_user_model
+from django.db import transaction
 from django.test import TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
@@ -763,7 +764,12 @@ class TrafficScoreTests(TrafficViewTestCase):
         self.assertEqual(response.status_code, 201)
         self.assertEqual(
             [(record['event'], record['kind']) for record in self.records()],
-            [('request', 'ags.scores'), ('grade_publish', 'grade_publish'), ('response', 'ags.scores')],
+            [
+                ('request', 'ags.scores'),
+                ('grade_publish', 'grade_publish'),
+                ('ags.score.persistence', 'ags.score.persistence'),
+                ('response', 'ags.scores'),
+            ],
         )
         self.assertEqual(len({record['corr_id'] for record in self.records()}), 1)
 
@@ -870,6 +876,55 @@ class TrafficScoreTests(TrafficViewTestCase):
         self.assertEqual(second['prev']['scoreGiven'], 80.0)
         self.assertEqual(second['body']['scoreGiven'], 60.0)
         self.assertEqual(second['status'], 201)
+
+    def test_first_score_is_logged_as_created_once_committed(self):
+        self.post_score(self.make_line_item(), given=80)
+
+        (record,) = self.records(event='ags.score.persistence')
+        stored = LtiAgsScore.objects.get()
+        body = record['body']
+        self.assertEqual(body['operation'], 'created')
+        self.assertEqual(body['score_record_id'], stored.pk)
+        self.assertEqual(body['line_item_id'], stored.line_item_id)
+        self.assertEqual(body['lti_config_id'], stored.line_item.lti_configuration_id)
+        self.assertEqual(body['learner_ref'], stored.user_id)
+        self.assertEqual(body['incoming']['scoreGiven'], 80.0)
+        self.assertIsNone(body['previous'])
+        self.assertIsNone(body['numeric_value_changed'])
+        self.assertTrue(body['transaction_committed'])
+        self.assertEqual(record['corr_id'], self.records(event='response')[0]['corr_id'])
+
+    def test_repeated_score_is_logged_as_updated_with_the_value_comparison(self):
+        line_item = self.make_line_item()
+        self.post_score(line_item, given=80, timestamp='2027-01-01T00:00:00+00:00')
+        self.post_score(line_item, given=80, timestamp='2027-01-02T00:00:00+00:00')
+        self.post_score(line_item, given=90, timestamp='2027-01-03T00:00:00+00:00')
+
+        _, same, changed = [record['body'] for record in self.records(event='ags.score.persistence')]
+        self.assertEqual(same['operation'], 'updated')
+        self.assertFalse(same['numeric_value_changed'])
+        self.assertNotEqual(same['previous']['timestamp'], same['incoming']['timestamp'])
+        self.assertTrue(changed['numeric_value_changed'])
+        self.assertEqual(changed['previous']['scoreGiven'], 80.0)
+        self.assertEqual(changed['incoming']['scoreGiven'], 90.0)
+        self.assertEqual(changed['score_record_id'], same['score_record_id'])
+
+    def test_score_is_logged_as_persisted_only_after_the_commit(self):
+        line_item = self.make_line_item()
+        with transaction.atomic():
+            self.post_score(line_item, given=80)
+            self.assertEqual(self.records(event='ags.score.persistence'), [])
+
+        self.assertEqual(len(self.records(event='ags.score.persistence')), 1)
+
+    def test_rolled_back_score_is_not_logged_as_persisted(self):
+        line_item = self.make_line_item()
+        with transaction.atomic():
+            self.post_score(line_item, given=80)
+            transaction.set_rollback(True)
+
+        self.assertFalse(LtiAgsScore.objects.exists())
+        self.assertEqual(self.records(event='ags.score.persistence'), [])
 
     def test_previous_score_is_only_the_same_learners_score(self):
         line_item = self.make_line_item()

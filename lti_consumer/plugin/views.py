@@ -985,7 +985,8 @@ class LtiAgsLineItemViewset(viewsets.ModelViewSet):
             context={'request': self.request},
         )
         serializer.is_valid(raise_exception=True)
-        serializer.save(line_item=line_item)
+        score = serializer.save(line_item=line_item)
+        traffic_log.log_score_persistence(score)
         headers = self.get_success_headers(serializer.data)
         return Response(
             serializer.data,

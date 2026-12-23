@@ -43,6 +43,7 @@ from django.apps import apps
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.exceptions import PermissionDenied, SuspiciousOperation
+from django.db import transaction
 from django.http import Http404
 from django.utils.functional import Promise
 from edx_django_utils.cache import TieredCache, get_cache_key
@@ -751,6 +752,18 @@ class TrafficContext:
             **fields,
         )
 
+    @never_raises
+    def write_score_persistence(self, body):
+        """
+        Write what was stored for a score. It is called after the commit, when the request scope has already ended.
+        """
+        self.write(
+            'ags.score.persistence',
+            TOOL_TO_PLATFORM,
+            kind='ags.score.persistence',
+            body={**body, 'transaction_committed': True},
+        )
+
     @staticmethod
     def elapsed_ms(started):
         """
@@ -1035,6 +1048,34 @@ def note_previous_score(score):
     context = _matched_context()
     if context:
         context.previous_score = _describe_score(score)
+
+
+@never_raises
+def log_score_persistence(score):
+    """
+    Write, once the database has committed, how the saved `score` changed the stored one.
+
+    A transaction that is rolled back writes no record. `note_previous_score` has to be called before the save.
+    """
+    context = _matched_context()
+    if not context or context.previous_score is _UNSET:
+        return
+    previous = context.previous_score
+    incoming = _describe_score(score)
+    fields = ('scoreGiven', 'scoreMaximum', 'timestamp')
+    body = {
+        'lti_config_id': context.config['pk'],
+        'line_item_id': score.line_item_id,
+        'score_record_id': score.pk,
+        'learner_ref': score.user_id,
+        'operation': 'created' if previous is None else 'updated',
+        'previous': None if previous is None else {field: previous[field] for field in fields},
+        'incoming': {field: incoming[field] for field in fields},
+        'numeric_value_changed': None if previous is None else any(
+            previous[field] != incoming[field] for field in ('scoreGiven', 'scoreMaximum')
+        ),
+    }
+    transaction.on_commit(lambda: context.write_score_persistence(body))
 
 
 @never_raises

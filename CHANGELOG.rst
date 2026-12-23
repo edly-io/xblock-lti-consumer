@@ -22,6 +22,8 @@ Unreleased
   the selected tools it writes the requests, responses and outbound calls of launches, keysets, access tokens, AGS and
   Deep Linking as JSON lines to the ``lti_consumer.traffic`` logger, with personal data and credentials removed. See
   the README.
+* feat: after a score is committed, the traffic log writes an ``ags.score.persistence`` record that says whether the
+  stored score was created or updated and whether its numeric value changed.
 * feat: add the global waffle flag ``lti_consumer.enable_traffic_log``, which switches the traffic log on and off from
   the Django admin.
 * Backport (Ulmo): pass context claim & use external config ``deployment_id`` in deep linking launch (PR #612; issues #611, #610).
