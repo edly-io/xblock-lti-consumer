@@ -26,6 +26,7 @@ from lti_consumer.lti_1p3.key_handlers import PlatformKeyHandler
 from lti_consumer.models import LtiAgsLineItem, LtiAgsScore, LtiConfiguration
 from lti_consumer.plugin import traffic_log
 from lti_consumer.plugin.traffic_log import TrafficContext, TrafficLogConfig
+from lti_consumer.plugin.traffic_log import _hash_id as hash_id
 from lti_consumer.tests.traffic_log_utils import (
     AGS_SCOPE,
     BROWSER_AGENT,
@@ -165,6 +166,8 @@ class TrafficViewTestCase(ResetSequencesAfterTestMixin, TrafficLogTestMixin, Lti
         launch_data = launch_data or self.launch_data()
         url = self.lti_config.get_lti_consumer().prepare_preflight_url(launch_data)
         hints = dict(parse_qsl(urlsplit(url).query))
+        # The message hint is derived from the LMS user id, so it must only be written as a hash.
+        self.secrets.append(hints['lti_message_hint'])
         params = {
             'client_id': self.lti_config.lti_1p3_client_id,
             'redirect_uri': f'http://{TOOL_HOST}/launch',
@@ -270,15 +273,15 @@ class TrafficLaunchTests(TrafficViewTestCase):
         self.assertEqual(login_start['direction'], 'platform_to_tool')
         self.assertEqual(login_start['body']['url'], f'http://{TOOL_HOST}/oidc')
         self.assertEqual(login_start['body']['message_type'], 'LtiResourceLinkRequest')
-        self.assertEqual(login_start['body']['parameters']['login_hint'], LEARNER_EXTERNAL_ID)
+        self.assertEqual(login_start['body']['parameters']['login_hint'], hash_id(LEARNER_EXTERNAL_ID))
         self.assertEqual(login_start['body']['parameters']['client_id'], self.lti_config.lti_1p3_client_id)
 
-    def test_launch_request_keeps_the_query_and_the_opaque_login_hint(self):
+    def test_launch_request_keeps_the_query_and_hashes_the_login_hint(self):
         self.launch()
         (request,) = self.records(event='request', kind='launch')
         self.assertEqual(request['direction'], 'tool_to_platform')
         self.assertEqual(request['method'], 'GET')
-        self.assertEqual(request['query']['login_hint'], LEARNER_EXTERNAL_ID)
+        self.assertEqual(request['query']['login_hint'], hash_id(LEARNER_EXTERNAL_ID))
         self.assertEqual(request['query']['state'], 'st')
         self.assertEqual(request['query']['nonce'], 'nn')
 
@@ -295,11 +298,11 @@ class TrafficLaunchTests(TrafficViewTestCase):
         self.assertEqual(request['lti_config']['config_id'], str(self.lti_config.config_id))
         self.assertEqual(request['lti_config']['location'], str(self.lti_config.location))
 
-    def test_id_token_claims_keep_opaque_ids_and_redact_personal_claims(self):
+    def test_id_token_claims_hash_the_learner_id_and_redact_personal_claims(self):
         self.launch()
         (id_token,) = self.records(kind='launch.id_token')
         claims = id_token['body']['id_token']['claims']
-        self.assertEqual(claims['sub'], LEARNER_EXTERNAL_ID)
+        self.assertEqual(claims['sub'], hash_id(LEARNER_EXTERNAL_ID))
         self.assertEqual(claims['name'], '[REDACTED:name]')
         self.assertEqual(claims['email'], '[REDACTED:email]')
         self.assertEqual(claims['preferred_username'], '[REDACTED:username]')
@@ -333,21 +336,21 @@ class TrafficLaunchTests(TrafficViewTestCase):
         )
         launch_data = self.launch_data(
             user_id=user.id, name=None, email=None, preferred_username=None,
-            custom_parameters={'login': LEARNER_USERNAME, 'who': f'by {LEARNER_NAME}', 'attempt': '1'},
+            custom_parameters={'login': LEARNER_USERNAME, 'who': f'by {LEARNER_NAME}', 'attempt': 'a-1'},
         )
         self.assertEqual(self.launch(launch_data).status_code, 200)
         (id_token,) = self.records(kind='launch.id_token')
         self.assertEqual(
             id_token['body']['id_token']['claims']['https://purl.imsglobal.org/spec/lti/claim/custom'],
-            {'login': '[REDACTED:pii-match]', 'who': '[REDACTED:pii-match]', 'attempt': '1'},
+            {'login': '[REDACTED:pii-match]', 'who': '[REDACTED:pii-match]', 'attempt': 'a-1'},
         )
 
-    def test_lms_user_id_is_logged_when_it_is_the_subject(self):
+    def test_lms_user_id_is_hashed_when_it_is_the_subject(self):
         self.launch(self.launch_data(external_user_id=None))
         (id_token,) = self.records(kind='launch.id_token')
-        self.assertEqual(id_token['body']['id_token']['claims']['sub'], LEARNER_USER_ID)
+        self.assertEqual(id_token['body']['id_token']['claims']['sub'], hash_id(LEARNER_USER_ID))
         (login_start,) = self.records(kind='oidc.login_start')
-        self.assertEqual(login_start['body']['parameters']['login_hint'], LEARNER_USER_ID)
+        self.assertEqual(login_start['body']['parameters']['login_hint'], hash_id(LEARNER_USER_ID))
 
     def test_response_record_has_status_and_outcome(self):
         self.launch()
@@ -779,7 +782,7 @@ class TrafficScoreTests(TrafficViewTestCase):
         (request,) = self.records(event='request')
         self.assertEqual(request['body']['scoreGiven'], 80)
         self.assertEqual(request['body']['scoreMaximum'], 100)
-        self.assertEqual(request['body']['userId'], LEARNER_EXTERNAL_ID)
+        self.assertEqual(request['body']['userId'], hash_id(LEARNER_EXTERNAL_ID))
         self.assertEqual(request['body']['attemptId'], 'a-1')
         self.assertEqual(request['body']['gradingProgress'], 'FullyGraded')
         self.assertEqual(request['body']['timestamp'], '2027-01-01T00:00:00+00:00')
@@ -791,7 +794,7 @@ class TrafficScoreTests(TrafficViewTestCase):
         (logged,) = self.records(event='response')
         self.assertEqual(logged['status'], 201)
         self.assertEqual(logged['body']['scoreGiven'], 80.0)
-        self.assertEqual(logged['body']['userId'], LEARNER_EXTERNAL_ID)
+        self.assertEqual(logged['body']['userId'], hash_id(LEARNER_EXTERNAL_ID))
         self.assertIsNone(logged['prev'])
         self.assertEqual(logged['line_item']['id'], line_item.id)
 
@@ -887,7 +890,7 @@ class TrafficScoreTests(TrafficViewTestCase):
         self.assertEqual(body['score_record_id'], stored.pk)
         self.assertEqual(body['line_item_id'], stored.line_item_id)
         self.assertEqual(body['lti_config_id'], stored.line_item.lti_configuration_id)
-        self.assertEqual(body['learner_ref'], stored.user_id)
+        self.assertEqual(body['learner_ref'], hash_id(stored.user_id))
         self.assertEqual(body['incoming']['scoreGiven'], 80.0)
         self.assertIsNone(body['previous'])
         self.assertIsNone(body['numeric_value_changed'])
@@ -997,15 +1000,15 @@ class TrafficResultsTests(TrafficViewTestCase):
         self.assertEqual(request['line_item']['id'], line_item.id)
         self.assertEqual(logged['status'], 200)
         self.assertEqual(len(logged['body']), 2)
-        self.assertEqual({row['userId'] for row in logged['body']}, {'ext-0', 'ext-1'})
+        self.assertEqual({row['userId'] for row in logged['body']}, {hash_id('ext-0'), hash_id('ext-1')})
 
-    def test_results_keep_the_opaque_user_ids_and_scores(self):
+    def test_results_hash_the_user_ids_and_keep_the_scores(self):
         line_item = self.make_line_item()
         self.add_scores(line_item, 1)
         self.client.get(self.score_url(line_item, 'results'))
         (logged,) = self.records(event='response')
         row = logged['body'][0]
-        self.assertEqual((row['userId'], row['resultScore'], row['resultMaximum']), ('ext-0', 1.0, 2.0))
+        self.assertEqual((row['userId'], row['resultScore'], row['resultMaximum']), (hash_id('ext-0'), 1.0, 2.0))
 
     def test_results_of_one_line_item_do_not_include_another(self):
         first, second = self.make_line_item(label='A'), self.make_line_item(label='B')
@@ -1013,7 +1016,7 @@ class TrafficResultsTests(TrafficViewTestCase):
         self.add_scores(second, 3, prefix='second')
         self.client.get(self.score_url(first, 'results'))
         (logged,) = self.records(event='response')
-        self.assertEqual({row['userId'] for row in logged['body']}, {'first-0', 'first-1'})
+        self.assertEqual({row['userId'] for row in logged['body']}, {hash_id('first-0'), hash_id('first-1')})
 
     def test_results_for_one_user_log_only_that_users_row(self):
         line_item = self.make_line_item()
@@ -1023,9 +1026,9 @@ class TrafficResultsTests(TrafficViewTestCase):
         })
         self.assertEqual(self.client.get(url).status_code, 200)
         (request,) = self.records(event='request')
-        self.assertIn('ext-1', request['path'])
+        self.assertTrue(request['path'].endswith(f"/results/{hash_id('ext-1')}"))
         (logged,) = self.records(event='response')
-        self.assertEqual([row['userId'] for row in logged['body']], ['ext-1'])
+        self.assertEqual([row['userId'] for row in logged['body']], [hash_id('ext-1')])
 
     def test_results_leave_out_scores_without_a_value(self):
         line_item = self.make_line_item()
@@ -1036,7 +1039,7 @@ class TrafficResultsTests(TrafficViewTestCase):
         )
         self.client.get(self.score_url(line_item, 'results'))
         (logged,) = self.records(event='response')
-        self.assertEqual([row['userId'] for row in logged['body']], ['ext-0'])
+        self.assertEqual([row['userId'] for row in logged['body']], [hash_id('ext-0')])
 
     def test_results_limit_is_logged_in_the_query_and_applied_to_the_body(self):
         line_item = self.make_line_item()
@@ -1065,7 +1068,7 @@ class TrafficResultsTests(TrafficViewTestCase):
         self.assertGreater(logged['body_len'], 20000)
         self.assertFalse(logged['body_truncated'])
         self.assertEqual(len(logged['body']), 100)
-        self.assertEqual({row['userId'] for row in logged['body']}, {f'ext-{n}' for n in range(100)})
+        self.assertEqual({row['userId'] for row in logged['body']}, {hash_id(f'ext-{n}') for n in range(100)})
 
     def test_parts_of_a_split_record_are_numbered_and_share_one_record_id(self):
         line_item = self.make_line_item()
@@ -1190,7 +1193,7 @@ class TrafficDeepLinkingResponseTests(ResetSequencesAfterTestMixin, TrafficLogTe
 
 class TrafficLeakTests(TrafficViewTestCase):
     """
-    No credential, name, email, username, browser IP or user agent in any scenario, and opaque ids still present.
+    No credential, name, email, username, browser IP or user agent in any scenario, and learner ids only as hashes.
     """
     def run_every_scenario(self):
         """
@@ -1223,19 +1226,152 @@ class TrafficLeakTests(TrafficViewTestCase):
         self.assertGreater(len(self.capture.lines), 20)
         self.assertEqual(find_leaks(self.capture.lines, self.secrets), [])
 
-    def test_opaque_ids_do_appear(self):
+    def test_learner_ids_appear_only_hashed(self):
         self.run_every_scenario()
         text = '\n'.join(self.capture.lines)
         for opaque in (LEARNER_EXTERNAL_ID, LEARNER_USER_ID):
-            self.assertIn(opaque, text)
-        self.assertIn('"login_hint": "' + LEARNER_EXTERNAL_ID + '"', text)
-        self.assertIn('"sub": "' + LEARNER_EXTERNAL_ID + '"', text)
+            self.assertNotIn(opaque, text)
+        hashed = hash_id(LEARNER_EXTERNAL_ID)
+        self.assertIn('"login_hint": "' + hashed + '"', text)
+        self.assertIn('"sub": "' + hashed + '"', text)
 
     def test_the_leak_check_detects_a_leak(self):
         raw_jwt = 'eyJhbGciOiJSUzI1NiJ9.eyJhIjoxfQ.c2ln'
         for leak in (LEARNER_NAME, LEARNER_EMAIL, BROWSER_IP, BROWSER_AGENT, 'Bearer abc.def', raw_jwt):
             self.assertTrue(find_leaks([f'{{"x": "{leak}"}}']), leak)
-        self.assertEqual(find_leaks(['{"sub": "ext-opaque-456"}']), [])
+        for raw_id in (LEARNER_USER_ID, LEARNER_EXTERNAL_ID):
+            self.assertTrue(find_leaks([f'{{"sub": "{raw_id}"}}']), raw_id)
+        self.assertEqual(find_leaks([f'{{"sub": "{hash_id(LEARNER_EXTERNAL_ID)}"}}']), [])
+
+
+class TrafficLearnerIdTests(TrafficViewTestCase):
+    """
+    One learner has one hash in every record that names them, and different learners have different hashes.
+    """
+    def setUp(self):
+        super().setUp()
+        self.xblock.due = timezone.now() + timedelta(days=9)
+        self.xblock.has_score = True
+        patcher = patch.object(type(self.xblock), 'set_user_module_score')
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def results_url(self, line_item, user_id):
+        return reverse('lti_consumer:lti-ags-view-results', kwargs={
+            'lti_config_id': self.lti_config.id, 'pk': line_item.id, 'user_id': user_id,
+        })
+
+    def test_one_learner_has_one_hash_from_login_start_to_results(self):
+        self.launch()
+        self.authorize('score', 'result.readonly')
+        line_item = self.make_line_item()
+        self.post_score(line_item, given=50)
+        self.post_score(line_item, given=60, timestamp='2027-01-02T00:00:00+00:00')
+        self.client.get(self.results_url(line_item, LEARNER_EXTERNAL_ID))
+
+        (login_start,) = self.records(kind='oidc.login_start')
+        (launch,) = self.records(event='request', kind='launch')
+        (id_token,) = self.records(kind='launch.id_token')
+        request = self.records(event='request', kind='ags.scores')[-1]
+        response = self.records(event='response', kind='ags.scores')[-1]
+        persistence = self.records(event='ags.score.persistence')[-1]
+        publish = self.records(event='grade_publish')[-1]
+        (results_request,) = self.records(event='request', kind='ags.results')
+        (results,) = self.records(event='response', kind='ags.results')
+
+        expected = hash_id(LEARNER_EXTERNAL_ID)
+        self.assertEqual(
+            {
+                'login_start': login_start['body']['parameters']['login_hint'],
+                'launch': launch['query']['login_hint'],
+                'sub': id_token['body']['id_token']['claims']['sub'],
+                'score request': request['body']['userId'],
+                'score response': response['body']['userId'],
+                'previous score': response['prev']['userId'],
+                'persistence': persistence['body']['learner_ref'],
+                'grade publish': publish['body']['score']['userId'],
+                'results path': results_request['path'].rsplit('/', 1)[1],
+                'results row': results['body'][0]['userId'],
+                'results id url': results['body'][0]['id'].rstrip('/').rsplit('/', 1)[1],
+            },
+            dict.fromkeys([
+                'login_start', 'launch', 'sub', 'score request', 'score response', 'previous score', 'persistence',
+                'grade publish', 'results path', 'results row', 'results id url',
+            ], expected),
+        )
+
+    def test_message_hint_is_hashed_in_login_start_and_launch(self):
+        self.launch()
+        (login_start,) = self.records(kind='oidc.login_start')
+        (launch,) = self.records(event='request', kind='launch')
+        hint = login_start['body']['parameters']['lti_message_hint']
+        self.assertRegex(hint, r'^hashed:[0-9a-f]{32}$')
+        self.assertEqual(launch['query']['lti_message_hint'], hint)
+
+    def test_two_learners_in_one_results_list_keep_distinct_hashes(self):
+        self.authorize('result.readonly')
+        line_item = self.make_line_item()
+        for user_id in (LEARNER_EXTERNAL_ID, 'second-learner-789'):
+            LtiAgsScore.objects.create(
+                line_item=line_item, user_id=user_id, score_given=1, score_maximum=2, timestamp=timezone.now(),
+                activity_progress='Completed', grading_progress='Pending',
+            )
+        self.client.get(self.score_url(line_item, 'results'))
+        (logged,) = self.records(event='response')
+        rows = {row['userId']: row['id'].rstrip('/').rsplit('/', 1)[1] for row in logged['body']}
+        expected = [hash_id(LEARNER_EXTERNAL_ID), hash_id('second-learner-789')]
+        self.assertEqual(rows, {value: value for value in expected})
+        self.assertNotIn('second-learner-789', '\n'.join(self.capture.lines))
+
+    def test_learner_in_a_one_word_comment_of_an_unfiltered_results_list_is_hashed(self):
+        self.authorize('result.readonly')
+        line_item = self.make_line_item()
+        LtiAgsScore.objects.create(
+            line_item=line_item, user_id=LEARNER_EXTERNAL_ID, score_given=1, score_maximum=2, timestamp=timezone.now(),
+            activity_progress='Completed', grading_progress='Pending', comment=LEARNER_EXTERNAL_ID,
+        )
+        self.client.get(self.score_url(line_item, 'results'))
+        (logged,) = self.records(event='response')
+        self.assertEqual(logged['body'][0]['comment'], hash_id(LEARNER_EXTERNAL_ID))
+
+    def test_learner_named_in_the_results_url_is_hashed_in_the_line_item_label(self):
+        self.authorize('result.readonly')
+        line_item = self.make_line_item(label=f'Quiz for {LEARNER_EXTERNAL_ID}')
+        self.client.get(self.results_url(line_item, LEARNER_EXTERNAL_ID))
+        (request,) = self.records(event='request')
+        self.assertEqual(request['line_item']['label'], f'Quiz for {hash_id(LEARNER_EXTERNAL_ID)}')
+
+    def test_learner_named_in_the_results_query_is_hashed_in_the_line_item_label(self):
+        self.authorize('result.readonly')
+        line_item = self.make_line_item(label=f'Quiz for {LEARNER_EXTERNAL_ID}')
+        self.client.get(self.score_url(line_item, 'results'), {'userId': LEARNER_EXTERNAL_ID})
+        (request,) = self.records(event='request')
+        self.assertEqual(request['query']['userId'], hash_id(LEARNER_EXTERNAL_ID))
+        self.assertEqual(request['line_item']['label'], f'Quiz for {hash_id(LEARNER_EXTERNAL_ID)}')
+
+    def test_learner_named_in_the_score_body_is_hashed_in_a_one_word_comment_and_the_label(self):
+        self.authorize('score')
+        line_item = self.make_line_item(label=f'Quiz for {LEARNER_EXTERNAL_ID}')
+        self.post_score(line_item, comment=LEARNER_EXTERNAL_ID)
+        (request,) = self.records(event='request')
+        self.assertEqual(request['body']['comment'], hash_id(LEARNER_EXTERNAL_ID))
+        self.assertEqual(request['line_item']['label'], f'Quiz for {hash_id(LEARNER_EXTERNAL_ID)}')
+
+    def test_launch_learner_ids_inside_custom_parameter_text_are_hashed(self):
+        self.launch(self.launch_data(custom_parameters={
+            'external': f'for {LEARNER_EXTERNAL_ID}', 'internal': f'for {LEARNER_USER_ID}',
+        }))
+        (id_token,) = self.records(kind='launch.id_token')
+        self.assertEqual(
+            id_token['body']['id_token']['claims']['https://purl.imsglobal.org/spec/lti/claim/custom'],
+            {'external': f'for {hash_id(LEARNER_EXTERNAL_ID)}', 'internal': f'for {hash_id(LEARNER_USER_ID)}'},
+        )
+
+    def test_token_records_keep_the_client_id_as_the_subject(self):
+        client_id = self.lti_config.lti_1p3_client_id
+        self.assertEqual(self.request_token().status_code, 200)
+        (response,) = self.records(event='response', kind='token')
+        self.assertEqual(response['body']['access_token']['claims']['sub'], client_id)
 
 
 @ddt.ddt
@@ -1470,6 +1606,25 @@ class TrafficFailureIsolationTests(TrafficViewTestCase):
                 self.client.get(self.list_url)
         self.assertIs(caught.exception, error)
 
+    def test_hashing_failure_keeps_the_responses_and_writes_no_learner_id(self):
+        self.xblock.due = timezone.now() + timedelta(days=9)
+        self.xblock.has_score = True
+        with patch.object(type(self.xblock), 'set_user_module_score'), \
+                patch.object(traffic_log, 'salted_hmac', side_effect=ValueError(LEARNER_EXTERNAL_ID)):
+            self.assertEqual(self.launch().status_code, 200)
+            self.authorize('score', 'result.readonly')
+            line_item = self.make_line_item()
+            self.assertEqual(self.post_score(line_item, comment=LEARNER_EXTERNAL_ID).status_code, 201)
+            results = self.client.get(self.score_url(line_item, 'results'), {'userId': LEARNER_EXTERNAL_ID})
+            self.assertEqual(results.status_code, 200)
+        self.assertEqual(find_leaks(self.capture.lines, self.secrets), [])
+        (request,) = self.records(event='request', kind='ags.scores')
+        self.assertEqual(request['body']['userId'], '[REDACTED:learner-id]')
+        self.assertTrue(self.hook_failures.lines)
+        self.assertTrue(all(
+            line == 'LTI traffic log could not hash a learner id: ValueError.' for line in self.hook_failures.lines
+        ))
+
     def test_context_is_cleared_after_a_failure(self):
         self.authorize('lineitem')
         with patch('lti_consumer.plugin.views.LtiAgsLineItemViewset.list', side_effect=RuntimeError('x')):
@@ -1576,7 +1731,7 @@ class GradePublishLogTests(TrafficLogTestMixin, TestCase):
         self.assertEqual(record['body']['outcome'], 'published')
         self.assertAlmostEqual(record['body']['normalized_score'], 0.8)
         self.assertEqual(record['body']['max_score'], 1.0)
-        self.assertEqual(record['body']['score']['userId'], LEARNER_EXTERNAL_ID)
+        self.assertEqual(record['body']['score']['userId'], hash_id(LEARNER_EXTERNAL_ID))
         self.block.set_user_module_score.assert_called_once()
 
     def test_score_above_the_maximum_logs_the_capped_normalized_score(self):

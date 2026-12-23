@@ -842,7 +842,7 @@ class LtiAgsLineItemViewset(viewsets.ModelViewSet):
         """
         lti_config_id = self.kwargs.get('lti_config_id')
         line_item_id = self.kwargs.get('pk')
-        traffic_log.bind_ags_request(self.action, lti_config_id, line_item_id)
+        traffic_log.bind_ags_request(self.action, lti_config_id, line_item_id, self.kwargs.get('user_id'))
         payload = request.data if request.method in ('POST', 'PUT', 'PATCH') else request.query_params
         traffic_log.log_request(payload if request.method in ('POST', 'PUT', 'PATCH') else None)
 

@@ -290,10 +290,23 @@ handler, because it adds the IP address of the learner to each line.
 * A record that does not fit in one line is split. Group the lines by ``rec_id``, sort them by ``part``, join the
   ``chunk`` values and parse the result as JSON. A missing ``part`` means that a line was lost.
 * A body over ``MAX_BODY_CHARS`` is cut and marked with ``body_truncated``. ``body_len`` is the full length.
-* User ids sent to the tool are kept. Names, emails, usernames, browser IPs and user agents are removed, by field name,
-  by email pattern and, on launches, by comparing with the values of the learner. JWTs are reduced to their header and
-  claims. An AGS ``comment`` keeps its JSON keys and scalar values, and free text is replaced by its
-  length unless ``LOG_COMMENT_TEXT`` is ``True``.
+* Learner ids (``sub``, ``userId``, ``login_hint``, the user in a results URL) and ``lti_message_hint`` are written as
+  ``hashed:`` followed by 32 hex characters. A ``sub`` that is the client id of the tool is kept. The same id always
+  gives the same value, until ``SECRET_KEY`` changes. To find one learner, compute the value of their id (the external
+  user id, or the LMS user id when the tool receives that) in an LMS shell and search for it:
+
+  .. code:: python
+
+      from django.utils.crypto import salted_hmac
+      'hashed:' + salted_hmac('lti_consumer.traffic_log.learner_id', '<id>', algorithm='sha256').hexdigest()[:32]
+
+* An id can stay readable where no field name points at it: in a tool's own text on a request that does not name that
+  learner, encoded inside the tool's ``state``, or, when shorter than 8 characters, inside other text. A custom
+  parameter that happens to equal the learner's short LMS user id is hashed too. Other log lines of the platform are
+  not changed by this.
+* Names, emails, usernames, browser IPs and user agents are removed, by field name, by email pattern and, on launches,
+  by comparing with the values of the learner. JWTs are reduced to their header and claims. An AGS ``comment`` keeps
+  its JSON keys and scalar values, and free text is replaced by its length unless ``LOG_COMMENT_TEXT`` is ``True``.
 * A request is only logged once its LTI configuration is known. An unknown configuration, or a launch whose
   ``lti_message_hint`` has expired, is not logged.
 

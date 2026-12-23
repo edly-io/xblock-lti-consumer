@@ -18,7 +18,7 @@ from edx_django_utils.cache import RequestCache
 
 from lti_consumer.models import LtiConfiguration
 from lti_consumer.plugin import compat, traffic_log
-from lti_consumer.plugin.traffic_log import Redactor, TrafficContext, TrafficLogConfig
+from lti_consumer.plugin.traffic_log import Redactor, TrafficContext, TrafficLogConfig, _hash_id
 from lti_consumer.tests.traffic_log_utils import (
     JWT_PATTERN,
     LEARNER_EMAIL,
@@ -366,12 +366,12 @@ class RedactorTests(TestCase):
         super().setUp()
         self.redactor = Redactor([LEARNER_NAME, LEARNER_EMAIL, LEARNER_USERNAME])
 
-    def test_opaque_ids_are_kept(self):
+    def test_learner_ids_are_hashed(self):
         body = {
             'sub': LEARNER_EXTERNAL_ID, 'userId': LEARNER_EXTERNAL_ID, 'login_hint': 'learner-opaque-123',
             'user_id': 42, 'lti_message_hint': 'abc123',
         }
-        self.assertEqual(self.redactor.redact(body), body)
+        self.assertEqual(self.redactor.redact(body), {key: _hash_id(value) for key, value in body.items()})
 
     def test_credentials_are_replaced_by_key_name(self):
         body = {'client_secret': 'zz', 'password': 'pw', 'refresh_token': 'rt', 'Cookie': 'a=b', 'private_key': 'k'}
@@ -391,7 +391,7 @@ class RedactorTests(TestCase):
     def test_jwt_key_is_reduced_to_header_and_claims(self):
         token = make_jwt({'iss': 'c', 'sub': LEARNER_EXTERNAL_ID}, signature='SIGNATUREVALUE')
         redacted = self.redactor.redact({'client_assertion': token})
-        self.assertEqual(redacted['client_assertion']['claims'], {'iss': 'c', 'sub': LEARNER_EXTERNAL_ID})
+        self.assertEqual(redacted['client_assertion']['claims'], {'iss': 'c', 'sub': _hash_id(LEARNER_EXTERNAL_ID)})
         self.assertEqual(redacted['client_assertion']['header'], {'alg': 'RS256', 'typ': 'JWT'})
         self.assertNotIn('SIGNATUREVALUE', json.dumps(redacted))
         self.assertNotIn(token, json.dumps(redacted))
@@ -417,7 +417,7 @@ class RedactorTests(TestCase):
     def test_claims_of_a_jwt_are_redacted_as_well(self):
         token = make_jwt({'sub': 'x', 'name': LEARNER_NAME, 'email': LEARNER_EMAIL})
         claims = self.redactor.redact({'id_token': token})['id_token']['claims']
-        self.assertEqual(claims, {'sub': 'x', 'name': '[REDACTED:name]', 'email': '[REDACTED:email]'})
+        self.assertEqual(claims, {'sub': _hash_id('x'), 'name': '[REDACTED:name]', 'email': '[REDACTED:email]'})
 
     @ddt.data(
         ('name', '[REDACTED:name]'),
@@ -475,7 +475,7 @@ class RedactorTests(TestCase):
         self.assertNotIn(LEARNER_USERNAME, json.dumps(redacted))
 
     def test_usage_keys_and_role_uris_are_not_mistaken_for_personal_data(self):
-        redactor = Redactor(['edx', 'learner'])
+        redactor = Redactor(['edx', 'learner'], client_id='learner')
         body = {
             'resource': 'block-v1:edX+DemoX+Demo_Course+type@lti_consumer+block@abc',
             'roles': ['http://purl.imsglobal.org/vocab/lis/v2/membership#Learner'],
@@ -635,6 +635,183 @@ class CommentRedactionTests(TestCase):
         off = TrafficContext(TrafficLogConfig({}), 'ags.scores')
         self.assertTrue(on.redactor.log_comment_text)
         self.assertFalse(off.redactor.log_comment_text)
+
+
+@ddt.ddt
+class LearnerIdHashTests(TestCase):
+    """
+    Test that a learner id has the same hash wherever it is found, and that it is never written raw.
+    """
+    RAW = 'learner-opaque-123'
+    MARKER = '[REDACTED:learner-id]'
+
+    def setUp(self):
+        super().setUp()
+        self.redactor = Redactor(client_id='client-1')
+        self.redactor.add_learner_ids(self.RAW)
+        self.hashed = _hash_id(self.RAW)
+
+    def test_hash_is_prefixed_and_32_hex_characters(self):
+        self.assertRegex(self.hashed, r'^hashed:[0-9a-f]{32}$')
+
+    def test_different_ids_have_different_hashes(self):
+        self.assertNotEqual(self.hashed, _hash_id('learner-opaque-124'))
+
+    def test_another_secret_key_gives_another_hash(self):
+        with override_settings(SECRET_KEY='another-synthetic-key'):
+            self.assertNotEqual(_hash_id(self.RAW), self.hashed)
+
+    def test_number_and_text_form_of_an_id_have_the_same_hash(self):
+        redacted = self.redactor.redact([{'user_id': 42}, {'userId': '42'}])
+        self.assertEqual(redacted[0]['user_id'], redacted[1]['userId'])
+
+    def test_a_hash_is_not_hashed_again(self):
+        self.assertEqual(_hash_id(self.hashed), self.hashed)
+
+    @ddt.data('sub', 'userId', 'user_id', 'login_hint', 'lti_message_hint', 'learner_ref')
+    def test_key_holding_an_id_gets_the_hash(self, key):
+        self.assertEqual(Redactor().redact({key: self.RAW}), {key: self.hashed})
+
+    @ddt.data(
+        ({'url': 'https://lms.example/x?login_hint=learner-opaque-123&a=1'},
+         {'url': 'https://lms.example/x?login_hint={h}&a=1'}),
+        ({'note': 'seen learner-opaque-123 today'}, {'note': 'seen {h} today'}),
+        ({'learner-opaque-123': 1}, {'{h}': 1}),
+    )
+    @ddt.unpack
+    def test_id_in_text_and_keys_gets_the_same_hash(self, value, expected):
+        expected = {key.format(h=self.hashed): item if item == 1 else item.format(h=self.hashed)
+                    for key, item in expected.items()}
+        self.assertEqual(self.redactor.redact(value), expected)
+
+    def test_url_encoded_query_value_has_the_hash_of_the_decoded_id(self):
+        redacted = self.redactor.redact({'q': 'a=1&login_hint=who%3Aone%20two'})
+        self.assertEqual(redacted, {'q': f"a=1&login_hint={_hash_id('who:one two')}"})
+
+    def test_url_encoded_registered_id_is_replaced_in_text(self):
+        redactor = Redactor()
+        redactor.add_learner_ids('who:one/two')
+        redacted = redactor.redact({'w': 'seen who%3Aone%2Ftwo here'})
+        self.assertEqual(redacted, {'w': f"seen {_hash_id('who:one/two')} here"})
+
+    @ddt.data('%3FuserId%3D', '%3FuserId%3d', '%2F', '%253FuserId%253D')
+    def test_registered_id_after_an_encoded_delimiter_is_replaced(self, delimiter):
+        redacted = self.redactor.redact({'w': f'next=https%3A%2F%2Flms.example%2Fx{delimiter}{self.RAW}'})
+        self.assertEqual(redacted, {'w': f'next=https%3A%2F%2Flms.example%2Fx{delimiter}{self.hashed}'})
+
+    def test_registered_id_inside_a_longer_word_is_not_replaced(self):
+        value = {'w': f'x{self.RAW} {self.RAW}4'}
+        self.assertEqual(self.redactor.redact(value), value)
+
+    def test_id_of_a_row_is_hashed_in_the_other_values_of_that_row_only(self):
+        redacted = Redactor().redact([
+            {'comment': 'first-learner', 'userId': 'first-learner'},
+            {'comment': 'first-learner', 'userId': 'second-learner'},
+        ])
+        self.assertEqual(redacted, [
+            {'comment': _hash_id('first-learner'), 'userId': _hash_id('first-learner')},
+            {'comment': 'first-learner', 'userId': _hash_id('second-learner')},
+        ])
+
+    def test_number_in_a_custom_parameter_equal_to_the_id_is_hashed(self):
+        redactor = Redactor()
+        redactor.add_learner_ids(42)
+        redacted = redactor.redact({'custom': {'uid': 42, 'attempt': 3, 'last': True}, 'scoreGiven': 42})
+        self.assertEqual(
+            redacted, {'custom': {'uid': _hash_id(42), 'attempt': 3, 'last': True}, 'scoreGiven': 42},
+        )
+
+    def test_id_inside_json_text_is_hashed_once(self):
+        redacted = self.redactor.redact({'w': json.dumps({'userId': self.RAW})})
+        self.assertEqual(json.loads(redacted['w']), {'userId': self.hashed})
+
+    @ddt.data('/lti-ags/3/results/{}', 'https://lms.example/lti_consumer/v1/lti/1/lti-ags/3/results/{}?limit=2')
+    def test_id_in_a_results_url_is_hashed_without_being_registered(self, url):
+        self.assertEqual(Redactor().redact({'w': url.format(self.RAW)}), {'w': url.format(self.hashed)})
+
+    @ddt.data(('a%3Ab', 'a:b'), ('one%40school.example', 'one@school.example'), ("o'neil-1", "o'neil-1"))
+    @ddt.unpack
+    def test_id_with_special_characters_in_a_results_url_has_the_hash_of_the_id(self, segment, learner_id):
+        redacted = Redactor().redact({'w': f'/lti-ags/3/results/{segment}'})
+        self.assertEqual(redacted, {'w': f'/lti-ags/3/results/{_hash_id(learner_id)}'})
+
+    def test_login_hint_inside_a_jwt_state_is_hashed(self):
+        redacted = self.redactor.redact({'state': make_jwt({'login_hint': self.RAW, 'sub': self.RAW})})
+        self.assertEqual(redacted['state']['claims'], {'login_hint': self.hashed, 'sub': self.hashed})
+
+    def test_sub_equal_to_the_client_id_is_kept(self):
+        self.assertEqual(self.redactor.redact({'sub': 'client-1'}), {'sub': 'client-1'})
+
+    def test_sub_is_hashed_when_the_client_id_is_not_known(self):
+        self.assertEqual(Redactor().redact({'sub': 'client-1'}), {'sub': _hash_id('client-1')})
+
+    def test_every_item_of_an_id_list_is_hashed(self):
+        redacted = self.redactor.redact({'userId': [self.RAW, 'other-learner-1']})
+        self.assertEqual(redacted, {'userId': [self.hashed, _hash_id('other-learner-1')]})
+
+    @ddt.data(None, '')
+    def test_empty_id_stays_empty(self, value):
+        self.assertEqual(self.redactor.redact({'userId': value}), {'userId': value})
+
+    def test_one_word_comment_equal_to_an_id_is_hashed(self):
+        self.assertEqual(self.redactor.redact({'comment': self.RAW}), {'comment': self.hashed})
+
+    def test_id_value_in_a_json_comment_is_hashed(self):
+        redacted = self.redactor.redact({'comment': json.dumps({'who': self.RAW})})
+        self.assertEqual(redacted['comment']['value'], {'who': self.hashed})
+
+    def test_id_is_hashed_when_comment_text_is_logged(self):
+        redactor = Redactor(log_comment_text=True)
+        redactor.add_learner_ids(self.RAW)
+        redacted = redactor.redact({'comment': f'work of {self.RAW}.'})
+        self.assertEqual(redacted, {'comment': f'work of {self.hashed}.'})
+
+    def test_id_in_a_logged_error_message_is_hashed(self):
+        error = traffic_log._describe_error(  # pylint: disable=protected-access
+            KeyError(f'no score for {self.RAW}'), self.redactor,
+        )
+        self.assertIn(self.hashed, error['message'])
+        self.assertNotIn(self.RAW, error['message'])
+
+    def test_longer_id_is_replaced_before_an_id_it_starts_with(self):
+        redactor = Redactor()
+        redactor.add_learner_ids('abcd-efgh', 'abcd-efgh-ijkl')
+        self.assertEqual(redactor.redact({'w': 'x abcd-efgh-ijkl'}), {'w': f"x {_hash_id('abcd-efgh-ijkl')}"})
+
+    def test_short_id_does_not_change_scores_timestamps_or_text(self):
+        redactor = Redactor()
+        redactor.add_learner_ids(42)
+        value = {'scoreGiven': 42, 'timestamp': '2027-01-01T00:00:42+00:00', 'note': 'attempt 42'}
+        self.assertEqual(redactor.redact(value), value)
+        custom = redactor.redact({'custom': {'uid': '42', 'note': 'try 42'}})
+        self.assertEqual(custom, {'custom': {'uid': _hash_id(42), 'note': 'try 42'}})
+
+    @ddt.data(
+        {'userId': 'learner-opaque-123'},
+        {'login_hint': 'learner-opaque-123'},
+        {'url': 'https://lms.example/x?userId=learner-opaque-123'},
+        {'url': '/lti-ags/3/results/learner-opaque-123'},
+        {'note': 'seen learner-opaque-123'},
+        {'comment': 'learner-opaque-123'},
+        {'sub': 'learner-opaque-123'},
+    )
+    def test_hashing_failure_writes_the_marker_and_never_the_id(self, value):
+        with patch.object(traffic_log, 'salted_hmac', side_effect=RuntimeError(self.RAW)), \
+                self.assertLogs(traffic_log.log, 'WARNING') as logs:
+            # `test.py` disables logging.
+            logging.disable(logging.NOTSET)
+            self.addCleanup(logging.disable, logging.CRITICAL)
+            redacted = json.dumps(self.redactor.redact(value))
+        self.assertIn(self.MARKER, redacted)
+        self.assertNotIn(self.RAW, redacted)
+        self.assertNotIn(self.RAW, ''.join(logs.output))
+
+    def test_id_with_a_lone_surrogate_becomes_the_marker(self):
+        self.assertEqual(self.redactor.redact({'userId': 'learner-\ud800'}), {'userId': self.MARKER})
+
+    def test_object_under_an_id_key_becomes_the_marker(self):
+        redacted = self.redactor.redact({'userId': {'value': self.RAW}})
+        self.assertEqual(redacted, {'userId': self.MARKER})
 
 
 class SplitRecordTests(TestCase):

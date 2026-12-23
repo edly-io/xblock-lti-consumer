@@ -27,7 +27,7 @@ LEARNER_COMMENT = 'secret comment from learner'
 BROWSER_IP = '203.0.113.9'
 BROWSER_AGENT = 'SecretBrowser/1.0'
 
-# Opaque identifiers that must stay readable in the traffic log.
+# Opaque learner identifiers, which are only written as hashes.
 LEARNER_USER_ID = 'learner-opaque-123'
 LEARNER_EXTERNAL_ID = 'ext-opaque-456'
 
@@ -92,12 +92,16 @@ def reassemble(lines):
     return records
 
 
+# Learner ids that must only be written as hashes.
+RAW_LEARNER_IDS = (LEARNER_USER_ID, LEARNER_EXTERNAL_ID)
+
+
 def find_leaks(lines, extra_secrets=()):
     """
-    Return what in `lines` must not be there: personal values, credentials and raw tokens.
+    Return what in `lines` must not be there: personal values, raw learner ids, credentials and raw tokens.
     """
     text = '\n'.join(lines)
-    leaks = [value for value in (*PERSONAL_VALUES, *extra_secrets) if value and value in text]
+    leaks = [value for value in (*PERSONAL_VALUES, *RAW_LEARNER_IDS, *extra_secrets) if value and value in text]
     leaks += JWT_PATTERN.findall(text)
     leaks += BEARER_PATTERN.findall(text)
     return leaks

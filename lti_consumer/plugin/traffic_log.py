@@ -3,8 +3,9 @@ Traffic log for LTI 1.3 exchanges between the platform and selected tools.
 
 Writes one JSON record per request, response or outbound call to the ``lti_consumer.traffic`` logger, for the LTI
 configurations selected by the ``LTI_TRAFFIC_LOG`` setting, while the ``lti_consumer.enable_traffic_log`` waffle flag
-is on. Opaque ids are kept. Names, emails, usernames, free text comments, browser IPs and user agents are redacted.
-Credentials are never written: a JWT is reduced to its decoded header and claims.
+is on. Learner ids, the login hint and the message hint are written as keyed hashes. Names, emails, usernames, free text
+comments, browser IPs and user agents are redacted. Credentials are never written: a JWT is reduced to its decoded
+header and claims.
 
 The functions called by views, key handlers and signals never raise and never change a response. A failure in here is
 reported as a warning on this module's own logger, with the exception class only.
@@ -18,7 +19,8 @@ reported as a warning on this module's own logger, with the exception class only
    configuration, otherwise nothing is written. ``MATCH`` takes the lists ``TOOL_HOSTS``, ``CLIENT_IDS``,
    ``EXTERNAL_IDS`` and ``CONFIG_IDS`` (the ``config_id`` UUID), and one hit in any list is enough.
    ``MAX_BODY_CHARS`` (64000) caps one body, ``MAX_LINE_BYTES`` (at most 4000) caps one line, and
-   ``LOG_COMMENT_TEXT`` (``False``) writes the text of AGS comments instead of their structure.
+   ``LOG_COMMENT_TEXT`` (``False``) writes the text of AGS comments instead of their structure. Learner ids are written
+   as ``hashed:`` values derived from ``SECRET_KEY``.
 .. setting_warning: The ``lti_consumer.traffic`` logger needs its own handler with a message-only formatter. Without a
    handler nothing is written.
 """
@@ -37,7 +39,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from functools import wraps
 from types import TracebackType
-from urllib.parse import parse_qsl, unquote_plus, urlsplit
+from urllib.parse import parse_qsl, quote, quote_plus, unquote, unquote_plus, urlsplit
 
 from django.apps import apps
 from django.conf import settings
@@ -45,6 +47,7 @@ from django.contrib.auth import get_user_model
 from django.core.exceptions import PermissionDenied, SuspiciousOperation
 from django.db import transaction
 from django.http import Http404
+from django.utils.crypto import salted_hmac
 from django.utils.functional import Promise
 from edx_django_utils.cache import TieredCache, get_cache_key
 from opaque_keys import OpaqueKey
@@ -65,6 +68,17 @@ MIN_LINE_BYTES = 1000
 MATCH_CACHE_TIMEOUT = 600
 MIN_KNOWN_VALUE_LENGTH = 3
 MAX_ERROR_CHAIN = 5
+# Shorter learner ids, such as LMS primary keys, would also match scores and timestamps inside other text.
+MIN_TOKEN_ID_LENGTH = 8
+
+# Changing the salt changes every hash, so records written before and after can't be joined.
+LEARNER_ID_SALT = 'lti_consumer.traffic_log.learner_id'
+LEARNER_ID_MARKER = '[REDACTED:learner-id]'
+HASHED_ID_REGEX = re.compile(r'hashed:[0-9a-f]{32}')
+# The last segment of an AGS results URL is the learner's id.
+RESULTS_USER_REGEX = re.compile(r'(/lti-ags/[^/\s?#]+/results/)([^/?#\r\n]+)')
+# Where an id can start: not inside a word, but right after a percent escape such as `%3D` or, encoded twice, `%253D`.
+ID_START = r'(?:(?<![^\W_])|(?<=%[0-9A-Fa-f]{2})|(?<=%25[0-9A-Fa-f]{2}))'
 
 TOOL_TO_PLATFORM = 'tool_to_platform'
 PLATFORM_TO_TOOL = 'platform_to_tool'
@@ -87,6 +101,7 @@ SECRET_KEYS = frozenset({'authorization', 'cookie', 'sessionid', 'signature'})
 SECRET_KEY_SUFFIXES = ('secret', 'password', 'privatekey', 'apikey', 'token')
 USERNAME_KEY_SUFFIX = 'username'
 EMAIL_KEY_SUFFIXES = ('email', 'emailaddress')
+LEARNER_ID_KEYS = frozenset({'loginhint', 'ltimessagehint', 'userid', 'learnerref'})
 NAME_KEYS = frozenset({'name', 'middlename', 'nickname', 'studentname', 'learnername'})
 NAME_KEY_SUFFIXES = ('fullname', 'firstname', 'lastname', 'givenname', 'familyname')
 PERSONAL_KEYS = frozenset({
@@ -96,7 +111,7 @@ PERSONAL_KEY_PREFIX = 'lisperson'
 
 # Identifiers issued by the platform. They may contain a learner's name or username by coincidence.
 PLATFORM_ID_KEYS = frozenset({
-    'iss', 'aud', 'azp', 'sub', 'client_id', 'login_hint', 'lti_message_hint', 'lti_deployment_id',
+    'iss', 'aud', 'azp', 'sub', 'client_id', 'lti_deployment_id',
 })
 PLATFORM_ID_VALUE_REGEX = re.compile(r'^(?:https?://purl\.imsglobal\.org/|[a-z]+-v1:|lb:|lib:)')
 
@@ -333,6 +348,43 @@ def _replace_emails(text):
     return ''.join(pieces) + text[end:]
 
 
+def _key_name(key):
+    """
+    Return `key` reduced to lowercase letters and digits, as the key name sets hold them.
+    """
+    return re.sub(r'[^a-z0-9]', '', key.lower())
+
+
+def _hash_id(value):
+    """
+    Return the keyed hash that stands for the learner identifier `value`, so that records can still be joined.
+
+    A value that is already a hash or the marker is returned unchanged. A value that can't be hashed becomes the
+    marker, never the input.
+    """
+    try:
+        text = str(value)
+        if text == LEARNER_ID_MARKER or HASHED_ID_REGEX.fullmatch(text):
+            return text
+        return f"hashed:{salted_hmac(LEARNER_ID_SALT, text, algorithm='sha256').hexdigest()[:32]}"
+    except Exception as exc:  # pylint: disable=broad-except
+        log.warning('LTI traffic log could not hash a learner id: %s.', type(exc).__name__)
+        return LEARNER_ID_MARKER
+
+
+def _hash_learner_value(value):
+    """
+    Return the replacement of the value of a learner id key. A list is hashed item by item.
+    """
+    if isinstance(value, (list, tuple)):
+        return [_hash_learner_value(item) for item in value]
+    if value in (None, ''):
+        return value
+    if isinstance(value, (str, int, float, Promise, uuid.UUID, Decimal)):
+        return _hash_id(value)
+    return LEARNER_ID_MARKER
+
+
 class Redactor:
     """
     Builds JSON-safe copies of values with personal data and credentials removed. The input is never changed.
@@ -340,13 +392,31 @@ class Redactor:
     Arguments:
         known_values (iterable): the learner's name, email and username when the launch data is available
         log_comment_text (bool): keep the text of comments instead of their structure
+        client_id (str): the client id of the tool, which is the only `sub` that is not hashed
     """
-    def __init__(self, known_values=(), log_comment_text=False):
-        self.known_values = [
-            value.strip().casefold() for value in known_values
+    def __init__(self, known_values=(), log_comment_text=False, client_id=None):
+        self.known_values = []
+        self.add_known_values(known_values)
+        self.learner_ids = set()
+        self.log_comment_text = log_comment_text
+        self.client_id = client_id
+
+    def add_known_values(self, values):
+        """
+        Add names, emails and usernames to look for.
+        """
+        self.known_values += [
+            value.strip().casefold() for value in values
             if isinstance(value, str) and len(value.strip()) >= MIN_KNOWN_VALUE_LENGTH
         ]
-        self.log_comment_text = log_comment_text
+
+    def add_learner_ids(self, *values):
+        """
+        Add learner ids, to be replaced with their hash also where no key name points at them.
+        """
+        self.learner_ids.update(
+            str(value) for value in values if isinstance(value, (str, int)) and str(value)
+        )
 
     def redact(self, value, key=None, in_custom=False, in_platform=False):
         """
@@ -361,19 +431,11 @@ class Redactor:
                 return replaced
 
         if isinstance(value, dict):
-            return {
-                self.scrub(str(child_key), in_custom): self.redact(
-                    child,
-                    key=str(child_key),
-                    in_custom=in_custom or child_key in CUSTOM_CLAIM_KEYS,
-                    in_platform=in_platform or child_key == PLATFORM_CLAIM_KEY,
-                )
-                for child_key, child in value.items()
-            }
+            return self._redact_dict(value, in_custom, in_platform)
         if isinstance(value, (list, tuple, set, frozenset)):
             return [self.redact(child, None, in_custom, in_platform) for child in value]
         if value is None or isinstance(value, (bool, int)):
-            return value
+            return _hash_id(value) if in_custom and str(value) in self.learner_ids else value
         if isinstance(value, float):
             return value if math.isfinite(value) else str(value)
         if isinstance(value, (str, Promise)):
@@ -389,15 +451,42 @@ class Redactor:
         # The text form of an unknown object, such as a user, could be personal data.
         return f'[UNSUPPORTED:{type(value).__name__}]'
 
+    def _redact_dict(self, value, in_custom, in_platform):
+        """
+        Return the redacted copy of a dictionary.
+
+        A learner id under one of its keys is also replaced in its other values, such as the comment of a results row.
+        It is forgotten afterwards, so that the cost of a long results list does not grow with the square of its length.
+        """
+        outer_ids = self.learner_ids
+        self.learner_ids = set(outer_ids)
+        self.add_learner_ids(*(
+            child for child_key, child in value.items() if _key_name(str(child_key)) in LEARNER_ID_KEYS
+        ))
+        try:
+            return {
+                self.scrub(str(child_key), in_custom): self.redact(
+                    child,
+                    key=str(child_key),
+                    in_custom=in_custom or child_key in CUSTOM_CLAIM_KEYS,
+                    in_platform=in_platform or child_key == PLATFORM_CLAIM_KEY,
+                )
+                for child_key, child in value.items()
+            }
+        finally:
+            self.learner_ids = outer_ids
+
     def _redact_by_key(self, value, key, in_platform):
         """
         Return the replacement required by the key name, or `_UNSET` when the key is not sensitive.
         """
-        name = re.sub(r'[^a-z0-9]', '', key.lower())
+        name = _key_name(key)
         if name == 'comment':
             return self.comment(value)
         if value in (None, ''):
             return _UNSET
+        if name in LEARNER_ID_KEYS or (name == 'sub' and (not self.client_id or value != self.client_id)):
+            return _hash_learner_value(value)
         if name in JWT_KEYS:
             return self.decode_jwt(value)
         if name in SECRET_KEYS or key in SECRET_CLAIM_KEYS or name.endswith(SECRET_KEY_SUFFIXES):
@@ -430,20 +519,48 @@ class Redactor:
         Return a `key=value` pair of a query string or form body, without its value when the key is sensitive.
         """
         key, value = match.groups()
-        replaced = self._redact_by_key(value, unquote_plus(key), in_platform=False)
+        key_name = unquote_plus(key)
+        if _key_name(key_name) in LEARNER_ID_KEYS | {'sub'}:
+            # Hashed as decoded, so that it equals the hash of the same id found elsewhere.
+            value = unquote_plus(value)
+        replaced = self._redact_by_key(value, key_name, in_platform=False)
         if replaced is _UNSET:
             return match.group()
         return f'{key}={replaced if isinstance(replaced, str) else "[REDACTED]"}'
 
     def scrub(self, text, in_custom=False, is_platform_id=False):
         """
-        Return `text` with tokens, email addresses, sensitive query parameters and known values removed.
+        Return `text` with tokens, email addresses, sensitive query parameters, known values and learner ids removed.
         """
+        # Before the email search, which would otherwise take an id that looks like an email out of its URL.
+        text = RESULTS_USER_REGEX.sub(lambda match: match.group(1) + _hash_id(unquote(match.group(2))), text)
         text = BEARER_REGEX.sub('[REDACTED:bearer]', DOTTED_RUN_REGEX.sub(_replace_jwt, text))
         text = _replace_emails(QUERY_PARAMETER_REGEX.sub(self._redact_query_parameter, text))
-        if not in_custom and (is_platform_id or PLATFORM_ID_VALUE_REGEX.match(text)):
-            return text
-        return '[REDACTED:pii-match]' if self._has_known_value(text, whole_words=not in_custom) else text
+        is_platform_value = not in_custom and (is_platform_id or PLATFORM_ID_VALUE_REGEX.match(text))
+        if not is_platform_value and self._has_known_value(text, whole_words=not in_custom):
+            return '[REDACTED:pii-match]'
+        return self._replace_learner_ids(text, exact_short_ids=in_custom)
+
+    def _replace_learner_ids(self, text, exact_short_ids):
+        """
+        Return `text` with the added learner ids, plain or URL-encoded, replaced by their hash.
+
+        An id under `MIN_TOKEN_ID_LENGTH` is only replaced when `exact_short_ids` is set and it is the whole text.
+        """
+        for learner_id in sorted(self.learner_ids, key=len, reverse=True):
+            if len(learner_id) < MIN_TOKEN_ID_LENGTH:
+                if exact_short_ids and text == learner_id:
+                    return _hash_id(learner_id)
+                continue
+            forms = {
+                learner_id,
+                quote(learner_id, safe='', errors='replace'),
+                quote_plus(learner_id, errors='replace'),
+            }
+            for form in forms:
+                if form in text:
+                    text = re.sub(rf'{ID_START}{re.escape(form)}(?![^\W_])', _hash_id(learner_id), text)
+        return text
 
     def _has_known_value(self, text, whole_words):
         """
@@ -481,7 +598,7 @@ class Redactor:
         if isinstance(parsed, (dict, list)):
             return {'kind': 'json', 'len': len(text), 'value': self._comment_json(parsed)}
         if self._is_token(text):
-            return text
+            return self._replace_learner_ids(text, exact_short_ids=True)
         return {
             'kind': 'text',
             'len': len(text),
@@ -504,8 +621,10 @@ class Redactor:
             }
         if isinstance(value, (list, tuple)):
             return [self._comment_json(child) for child in value]
-        if isinstance(value, str) and not self._is_token(value):
-            return {'str_len': len(value)}
+        if isinstance(value, str):
+            if not self._is_token(value):
+                return {'str_len': len(value)}
+            return self._replace_learner_ids(self.redact(value), exact_short_ids=True)
         return self.redact(value)
 
     def _is_token(self, text):
@@ -671,8 +790,10 @@ class TrafficContext:
         Attach the LTI configuration when the setting selects it, with the learner values to look for while redacting.
         """
         if _is_match(self.conf, facts, get_urls):
+            self.redactor.client_id = facts['client_id']
             if launch_data:
-                self.redactor = Redactor(_learner_values(launch_data), self.conf.log_comment_text)
+                self.redactor.add_known_values(_learner_values(launch_data))
+                self.redactor.add_learner_ids(launch_data.external_user_id, launch_data.user_id)
             self.config = facts
 
     def bind_model(self, lti_config, launch_data=None):
@@ -964,9 +1085,11 @@ def bind_external_config(external_id, external_config):
 
 
 @never_raises
-def bind_ags_request(action, lti_config_pk, line_item_pk=None):
+def bind_ags_request(action, lti_config_pk, line_item_pk=None, user_id=None):
     """
     Attach the configuration and line item named in the URL of an AGS request to the current request.
+
+    `user_id` is the learner named in the URL, so that the id is also hashed where it appears in other text.
 
     They are looked up by primary key here because authentication, which also loads them, can fail.
     """
@@ -974,6 +1097,7 @@ def bind_ags_request(action, lti_config_pk, line_item_pk=None):
     if not context:
         return
     context.kind = f"ags.{action or 'unknown'}"
+    context.redactor.add_learner_ids(user_id)
     try:
         lti_config = _get_model('LtiConfiguration').objects.filter(pk=lti_config_pk).first()
     except ValueError:
@@ -1037,6 +1161,9 @@ def log_request(body):
     context = _matched_context()
     if context:
         context.body = body
+        context.redactor.add_learner_ids(*(
+            source.get('userId') for source in (body, getattr(context.request, 'GET', None)) if hasattr(source, 'get')
+        ))
         context.write_request()
 
 

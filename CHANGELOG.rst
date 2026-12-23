@@ -20,8 +20,8 @@ Unreleased
 -------------------
 * feat: add an optional LTI 1.3 traffic log, off by default and configured by the ``LTI_TRAFFIC_LOG`` setting. For
   the selected tools it writes the requests, responses and outbound calls of launches, keysets, access tokens, AGS and
-  Deep Linking as JSON lines to the ``lti_consumer.traffic`` logger, with personal data and credentials removed. See
-  the README.
+  Deep Linking as JSON lines to the ``lti_consumer.traffic`` logger, with personal data and credentials removed and
+  learner ids hashed. See the README.
 * feat: after a score is committed, the traffic log writes an ``ags.score.persistence`` record that says whether the
   stored score was created or updated and whether its numeric value changed.
 * feat: add the global waffle flag ``lti_consumer.enable_traffic_log``, which switches the traffic log on and off from
