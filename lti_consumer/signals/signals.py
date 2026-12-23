@@ -7,7 +7,7 @@ from django.db.models.signals import post_save
 from django.dispatch import receiver, Signal
 
 from lti_consumer.models import LtiAgsScore
-from lti_consumer.plugin import compat
+from lti_consumer.plugin import compat, traffic_log
 
 
 log = logging.getLogger(__name__)
@@ -38,6 +38,7 @@ def publish_grade_on_score_update(sender, instance, **kwargs):  # pylint: disabl
             line_item.resource_link_id,
             lti_config.location,
         )
+        traffic_log.log_grade_publish('out_of_scope', instance)
         return
 
     # The grade being submitted must be the final one - `FullyGraded`. This is routine, expected
@@ -45,6 +46,7 @@ def publish_grade_on_score_update(sender, instance, **kwargs):  # pylint: disabl
     # common than the final one), so it's silently skipped here, not logged, to avoid flooding
     # the logs.
     if instance.grading_progress != LtiAgsScore.FULLY_GRADED:
+        traffic_log.log_grade_publish('not_fully_graded', instance)
         return
 
     # From here on the score is final, so failing to publish it is the actionable case worth
@@ -70,6 +72,7 @@ def publish_grade_on_score_update(sender, instance, **kwargs):  # pylint: disabl
             instance.score_given,
             instance.score_maximum,
         )
+        traffic_log.log_grade_publish('not_publishable', instance)
         return
 
     try:
@@ -82,6 +85,7 @@ def publish_grade_on_score_update(sender, instance, **kwargs):  # pylint: disabl
                 line_item.resource_link_id,
                 block.has_score,
             )
+            traffic_log.log_grade_publish('not_scored', instance)
         else:
             # Computed once and reused below: previously `is_past_due()`/`accept_grades_past_due`
             # were never evaluated at all when `has_score` was False (short-circuited by `and`),
@@ -105,7 +109,9 @@ def publish_grade_on_score_update(sender, instance, **kwargs):  # pylint: disabl
                     user,
                     score,
                 )
-                block.set_user_module_score(user, score, block.max_score(), instance.comment)
+                max_score = block.max_score()
+                block.set_user_module_score(user, score, max_score, instance.comment)
+                traffic_log.log_grade_publish('published', instance, normalized_score=score, max_score=max_score)
             else:
                 log.info(
                     "LTI AGS grade publish skipped: score=%r resource_link_id=%s has_score=%s "
@@ -116,6 +122,7 @@ def publish_grade_on_score_update(sender, instance, **kwargs):  # pylint: disabl
                     is_past_due,
                     block.accept_grades_past_due,
                 )
+                traffic_log.log_grade_publish('past_due', instance)
 
     # This is a catch all exception to catch and log any issues related to loading the block
     # from the modulestore and other LMS API calls
@@ -126,6 +133,7 @@ def publish_grade_on_score_update(sender, instance, **kwargs):  # pylint: disabl
             line_item.resource_link_id,
             exc,
         )
+        traffic_log.log_grade_publish('error', instance, error=exc)
         raise exc
 
 

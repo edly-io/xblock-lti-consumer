@@ -66,6 +66,19 @@ ENABLE_DATABASE_CONFIG = 'enable_database_config'
 # .. toggle_warning: None.
 ENABLE_EXTERNAL_MULTIPLE_LAUNCH_URLS = 'enable_external_multiple_launch_urls'
 
+# .. toggle_name: lti_consumer.enable_traffic_log
+# .. toggle_implementation: WaffleFlag
+# .. toggle_default: False
+# .. toggle_description: Turns on the LTI 1.3 traffic log for the tools selected by the LTI_TRAFFIC_LOG setting. The
+#    flag has no course scope, because the access token and keyset endpoints have no course.
+# .. toggle_use_cases: open_edx
+# .. toggle_creation_date: 2026-12-22
+# .. toggle_tickets: https://github.com/edly-io/xblock-lti-consumer/pull/17
+# .. toggle_warning: Has no effect unless LTI_TRAFFIC_LOG is set and its ENABLED_UNTIL is in the future. Use the
+#    "Everyone" field. Requests from a tool's server carry no user or cookies, so the user and percent rules would
+#    log only part of an exchange.
+ENABLE_TRAFFIC_LOG = 'enable_traffic_log'
+
 
 def get_external_config_waffle_flag():
     """
@@ -98,6 +111,15 @@ def get_external_multiple_launch_urls_waffle_flag():  # pragma: nocover
     # pylint: disable=import-error,import-outside-toplevel
     from openedx.core.djangoapps.waffle_utils import CourseWaffleFlag
     return CourseWaffleFlag(f'{WAFFLE_NAMESPACE}.{ENABLE_EXTERNAL_MULTIPLE_LAUNCH_URLS}', __name__)
+
+
+def get_traffic_log_waffle_flag():  # pragma: nocover
+    """
+    Import and return the global Waffle flag for enabling the LTI 1.3 traffic log.
+    """
+    # pylint: disable=import-error,import-outside-toplevel
+    from edx_toggles.toggles import WaffleFlag
+    return WaffleFlag(f'{WAFFLE_NAMESPACE}.{ENABLE_TRAFFIC_LOG}', __name__)
 
 
 def load_enough_xblock(location):  # pragma: nocover
